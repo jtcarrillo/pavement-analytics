@@ -27,6 +27,13 @@ prediction work during comparisons. A failed explanation has an explicit
 status. Family and selected-model exports retain their existing meanings.
 Older comparison tables can display only the explanations originally saved.
 
+The final **Errors and warnings** section combines saved pipeline warnings,
+model evaluation failures, and field checks over the available modeling rows.
+Each finding identifies its scope, count and unit. A row can have more than one
+finding. The map omits rows with incomplete or invalid coordinates. Negative
+signed PCI changes are valid. A completed dashboard can describe only the
+stages and artifacts available when the report was built.
+
 ## Version 0.6.1 numerical release notes
 
 Full runs exclude inspection intervals shorter than 365 days from both

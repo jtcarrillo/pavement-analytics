@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import unittest
 
 import numpy as np
@@ -82,7 +83,8 @@ class StudyReportingTests(unittest.TestCase):
         build_study_report(self.out, [self.summary], {},
                            surfaces=[("AC", data, ["x", "category", "near_constant"], ["level", "constant"], coords)])
         html = (self.out / "dashboard.html").read_text()
-        sections = ["associations", "distributions", "locations", "top-models", "top-impact", "other-models", "insights"]
+        sections = ["associations", "distributions", "locations", "top-models", "top-impact", "other-models",
+                    "insights", "errors-warnings"]
         positions = [html.index(f'<section id="{name}">') for name in sections]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('title="4 complete pairs">-1.00<', html)
@@ -93,6 +95,51 @@ class StudyReportingTests(unittest.TestCase):
         self.assertIn("&lt;tag&gt;", html)
         self.assertNotIn("<tag>", html)
         self.assertIn("3 observed · 1 missing", html)
+
+    def test_errors_and_warnings_identify_data_issues_without_raw_values(self):
+        data = pd.DataFrame({
+            "weather": [1., np.nan, np.inf, 7., np.nan],
+            "family_total": [2., 3., "private_invalid_target", "", 1.],
+            "flat": [3.] * 5,
+            "group_id": ["private_group_x"] * 5,
+        })
+        coords = pd.DataFrame({"latitude": [0., 0., 0., 95., None], "longitude": [1.] * 5})
+        surfaces = iter([("AC", data, ["weather", "flat"], ["family_total"], coords)])
+        build_study_report(self.out, [self.summary], {}, surfaces=surfaces)
+        html = (self.out / "dashboard.html").read_text()
+        diagnostics = html.split('<section id="errors-warnings"><h2>Errors and warnings</h2>')[1]
+        self.assertIn('href="#errors-warnings"', html)
+        self.assertNotIn('<section id="', diagnostics)
+        issue_rows = re.findall(r"<tr>(.*?)</tr>", diagnostics)
+        for scope, finding, count in [
+            ("AC · weather", "Missing feature values", 2),
+            ("AC · weather", "Invalid numeric values", 1),
+            ("AC · family_total", "Missing target values", 1),
+            ("AC · family_total", "Invalid numeric values", 1),
+            ("AC · flat", "Constant feature", None),
+            ("AC", "Missing coordinates", 1),
+            ("AC", "Invalid coordinates", 1),
+        ]:
+            with self.subTest(scope=scope, finding=finding):
+                matching = [row for row in issue_rows if f"<td>{scope}</td>" in row
+                            and f"<td>{finding}</td>" in row]
+                self.assertEqual(len(matching), 1)
+                if count is not None:
+                    self.assertIn(f"<td>{count}</td>", matching[0])
+        self.assertNotIn("private_group_x", diagnostics)
+        self.assertNotIn("private_invalid_target", diagnostics)
+
+    def test_clean_data_and_older_runs_distinguish_check_coverage(self):
+        frame = pd.DataFrame({"x": [1, 2, 3], "y": [2, 3, 4]})
+        coords = pd.DataFrame({"latitude": [0.] * 3, "longitude": [1.] * 3})
+        build_study_report(self.out, [self.summary], {}, surfaces=[("AC", frame, ["x"], ["y"], coords)])
+        clean = (self.out / "dashboard.html").read_text().split('<section id="errors-warnings">')[1]
+        self.assertIn("No errors or warnings", clean)
+        self.assertNotIn("Row-level checks unavailable", clean)
+
+        build_study_report(self.out, [self.summary], {})
+        historical = (self.out / "dashboard.html").read_text().split('<section id="errors-warnings">')[1]
+        self.assertIn("Row-level checks unavailable", historical)
 
     def test_top_five_use_cv_skill_and_exact_model_impact_across_predictor_sets(self):
         rows = [{"candidate": f"model{i}", "family": "elastic_net", "feature_set": "all",

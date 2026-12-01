@@ -230,6 +230,7 @@ def select_covariates(table: pd.DataFrame, requested: list[str] | None = None) -
         if chosen is not None and col not in chosen:
             audit.append({"column": col, "disposition": "DROP_NOT_REQUESTED", "kind": None})
             continue
+        populated = table[col].notna() & table[col].astype("string").str.strip().ne("").fillna(False)
         if key in NUMERIC:
             series = pd.to_numeric(table[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
             table[col] = series.where(series.ge(0))
@@ -249,9 +250,11 @@ def select_covariates(table: pd.DataFrame, requested: list[str] | None = None) -
             disposition = "KEEP"
             features.append(col)
         audit.append({"column": col, "disposition": disposition, "kind": kind,
-                      "missing_rows": int(table[col].isna().sum())})
+                      "missing_rows": int(table[col].isna().sum()),
+                      "invalid_rows": int((populated & table[col].isna()).sum())})
     # Every row needs this value: omitted numeric fields become NaN when pandas
     # constructs the table, which would break the strict JSON run audit.
     for record in audit:
         record.setdefault("missing_rows", int(table[record["column"]].isna().sum()))
-    return features, pd.DataFrame(audit, columns=["column", "disposition", "kind", "missing_rows"])
+        record.setdefault("invalid_rows", 0)
+    return features, pd.DataFrame(audit, columns=["column", "disposition", "kind", "missing_rows", "invalid_rows"])

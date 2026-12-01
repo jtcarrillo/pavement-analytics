@@ -12,6 +12,8 @@ import re
 import numpy as np
 import pandas as pd
 
+from .report_audits import audit_findings
+from .report_model_diagnostics import model_findings
 from .report_exploration import exploration_sections
 from .security import SafeError, reject_links
 from .two_stage import STAGE_PREDICTION_COLUMNS, STAGE_METRIC_COLUMNS
@@ -423,6 +425,29 @@ def _ranked_models(rows):
             or '<p>No additional model attempts.</p>')
 
 
+def _errors_and_warnings(audit, summaries, models, findings_by_surface):
+    findings = audit_findings(audit) + model_findings(summaries, models)
+    for entries in findings_by_surface.values():
+        findings.extend(entries)
+    expected = {row["material"] for row in summaries}
+    missing = sorted(expected - findings_by_surface.keys())
+    notes = []
+    if missing or not findings_by_surface:
+        coverage = " for " + _text(", ".join(missing)) if missing else ""
+        notes.append(f'<p class="caption">Row-level checks unavailable{coverage}. '
+                     'This report shows the diagnostics available in the saved run.</p>')
+    if audit.get("task_mode") == "original_pipeline" and "pipeline_warnings" not in audit:
+        notes.append('<p class="caption">Original pipeline warning log unavailable.</p>')
+    if not findings:
+        return '<p>No errors or warnings were found in the available checks.</p>' + ''.join(notes)
+    findings.sort(key=lambda row: (row[0] != "Error", row[1], row[2]))
+    rows = [[severity, scope, issue, _number(count, 0), unit, detail]
+            for severity, scope, issue, count, unit, detail in findings]
+    notes.append('<p>Counts apply to each finding. A record can appear in more than one row. '
+                 'A dash means the run did not record a count.</p>')
+    return ''.join(notes) + _table(["Severity", "Scope", "Finding", "Count", "Unit", "Details"], rows)
+
+
 def build_study_report(out: Path, summaries: list[dict], audit: dict,
                        model_root: Path | None = None, *, surfaces=()) -> None:
     """Consolidate model tables and write a self-contained private HTML report."""
@@ -685,6 +710,7 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
 body{margin:0 auto;padding:28px;max-width:1250px;line-height:1.55}h1{font-size:2rem;margin:0}h2{font-size:1.35rem;line-height:1.3}h3{font-size:1.05rem}p{margin:.8rem 0}
 header{padding:12px 0 26px}section{background:white;border:1px solid #d9e4ee;border-radius:12px;padding:22px;margin-bottom:22px}a{color:#066f80}nav{display:flex;flex-wrap:wrap;gap:16px}.caption,.empty{font-size:.86rem;color:#51657c}.notice{background:#fff6e6;border-left:4px solid #bc7b13;padding:10px 14px}.badge{display:inline-block;border-radius:5px;background:#e9f0f6;padding:3px 8px}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{padding:9px;text-align:left;vertical-align:top;border-bottom:1px solid #e0e8ef;overflow-wrap:anywhere}th{background:#f0f5f8;font-weight:650}tbody tr:nth-child(even){background:#f8fafc}.charts{display:grid;grid-template-columns:1fr 1fr;gap:28px}svg{width:100%;height:auto}svg text{font-family:inherit;font-size:12px}summary{cursor:pointer;font-weight:650;margin:14px 0}footer{font-size:.84rem;color:#51657c}
 .matrix{max-height:32rem;overflow:auto}.matrix th{position:sticky;top:0;z-index:1}.matrix th:first-child{left:0;z-index:2}.matrix td,.matrix th{min-width:4rem;text-align:center}.matrix th:first-child{min-width:10rem;text-align:left}.distributions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px}figure{min-width:0;margin:0;border:1px solid #d9e4ee;border-radius:8px;padding:12px}figure strong,figure small{display:block;overflow-wrap:anywhere}small{color:#51657c}.freq span{display:block;background:#16827d;height:6px}.freq{font-size:.82rem}.location-map{max-height:36rem}.charts>*{min-width:0}.matrix td{font-variant-numeric:tabular-nums}details>summary{overflow-wrap:anywhere}
+#errors-warnings table{min-width:48rem}#errors-warnings :is(th,td):is(:nth-child(1),:nth-child(4),:nth-child(5)){white-space:nowrap}
 @media(max-width:760px){body{padding:12px}section{padding:14px}.charts{grid-template-columns:1fr}table{font-size:.8rem}}
 @media print{@page{size:landscape;margin:12mm}body{max-width:none;padding:0;background:white;font-size:10pt}section{border-radius:0;padding:10pt;margin:0 0 12pt;break-inside:auto}h1,h2,h3{break-after:avoid}.target{break-before:page}.charts{grid-template-columns:1fr 1fr;gap:16pt}.charts>div{break-inside:avoid}svg{max-height:155mm}table{font-size:8pt;table-layout:fixed}th,td{padding:5pt}thead{display:table-header-group}tr{break-inside:avoid}.table-wrap{overflow:visible}details>*{display:block}summary{display:none}nav{display:none}a{color:inherit;text-decoration:none}}
 </style></head><body><header><h1>Deduct predictability study</h1>
@@ -698,13 +724,17 @@ header{padding:12px 0 26px}section{background:white;border:1px solid #d9e4ee;bor
         ("associations", "Feature associations"), ("distributions", "Feature and target distributions"),
         ("locations", "Data points by location"), ("top-models", "Top five models"),
         ("top-impact", "Feature impact for the top five models"), ("other-models", "All other models"),
-        ("insights", "Additional insights and visualizations")]
+        ("insights", "Additional insights and visualizations"), ("errors-warnings", "Errors and warnings")]
     navigation = '<nav aria-label="Report sections">' + ''.join(
         f'<a href="#{key}">{name}</a>' for key, name in sections) + '</nav>'
     start = html.index('<nav aria-label="Download')
     downloads = html[start:html.index('</nav>', start) + 6]
     html = html[:start] + navigation + '</header><main>'
-    bodies = [*exploration_sections(surfaces), *_ranked_models(model_rows), main + "<!-- run report links -->" + downloads]
+    findings_by_surface = {}
+    plots = exploration_sections(surfaces, findings_by_surface=findings_by_surface,
+                                numeric_features=audit.get("climate_features") or ())
+    diagnostics = _errors_and_warnings(audit, records, model_rows, findings_by_surface)
+    bodies = [*plots, *_ranked_models(model_rows), main + "<!-- run report links -->" + downloads, diagnostics]
     for (key, heading), body in zip(sections, bodies):
         html += f'<section id="{key}"><h2>{heading}</h2>{body}</section>'
     html += '</main>' + '<footer>This report is self-contained and makes no network requests. Outputs remain in the private run directory.</footer></body></html>'

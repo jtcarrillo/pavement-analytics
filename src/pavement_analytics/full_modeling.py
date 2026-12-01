@@ -25,6 +25,7 @@ from .study_reporting import build_study_report
 from .model_runtime import model_options, fit_budget, check_budget
 from .model_tasks import task_key, verified_task
 from .rate_diagnostics import rate_interval_diagnostics
+from .report_audits import full_audit_details, safe_stages
 
 
 def _read(path: Path) -> pd.DataFrame:
@@ -327,7 +328,7 @@ def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
                  "partition": {"grouping": "declared_group", "validation_groups": len(plan),
                                "shared_plan": "07_modeling/partitions.csv", **partition_stats},
                  "analysis_note": "Original inspection-pair, interval climate, pavement-grade and construction-aging definitions are preserved. This is retrospective explanatory modeling, not a prospective forecast.",
-                 "stages": {key: value.get("status") for key, value in pipeline_report.get("stages", {}).items()},
+                 "stages": safe_stages(pipeline_report), **full_audit_details(pipeline_report),
                  "source_report": "run_report.json"}
         write_json(staging / "sweep_summary.json", {"summaries": summaries, "audit": audit})
         staging.rename(out)
@@ -375,8 +376,14 @@ def consolidate_full_models(out: Path, summaries: list[dict] | None = None,
     if not disjoint(report_out.resolve(), out.resolve()):
         raise SafeError("FULL_REPORT_MUST_BE_SEPARATE_FROM_MODELS")
     Boundary.create(source_root(), report_out)
+    if pipeline_report is None:
+        saved_report = out.parent / "run_report.json"
+        reject_links(saved_report)
+        if saved_report.is_file():
+            pipeline_report = read_json(saved_report)
     if pipeline_report is not None:
-        audit["stages"] = {key: value.get("status") for key, value in pipeline_report.get("stages", {}).items()}
+        audit["stages"] = safe_stages(pipeline_report)
+        audit.update(full_audit_details(pipeline_report))
     write_json(report_out / "report_audit.json", audit)
     build_study_report(report_out, summaries, audit, model_root=out, surfaces=_report_surfaces(out, summaries))
     links = []

@@ -12,6 +12,7 @@ from sklearn.linear_model import ElasticNet
 
 from pavement_analytics.full_modeling import _rate_benchmark, consolidate_full_models, run_full_models
 from pavement_analytics.original.common import Run
+from pavement_analytics.report_audits import audit_findings
 from pavement_analytics.security import SafeError
 from pavement_analytics.study_modeling import _estimator, make_partitions, search_levels
 from temp_support import temporary_directory
@@ -59,6 +60,54 @@ class FullModelTests(unittest.TestCase):
         self.report = {"stages": {"04_climate_PCC": {"status": "complete", "stats": {"rows": 72, "rows_with_climate": 72}}}}
         self.cfg = {"surfaces": ["PCC"], "dr_cv_reps": 3,
                     "climate_start_year": 1980, "climate_end_year": 2020}
+
+    def test_historical_report_recovers_safe_pipeline_warnings_and_rejection_reasons(self):
+        model_out = self.pipeline / "09_local_models"
+        model_out.mkdir()
+        private = "PRIVATE_SOURCE_FILENAME"
+        pipeline_report = {
+            "stages": {"01_split": {"status": "completed", "stats": {"exclusion_reasons": {"invalid_pci": 4}}},
+                       "04_climate_PCC": {"status": "failed", "error": private},
+                       private: {"status": "failed"}},
+            "warnings": [{"stage": "01_split", "code": "INPUT_EXCLUDED", "count": 4, "message": private},
+                         {"stage": "04_climate_PCC", "code": "CLIMATE_MISSING", "count": 3, "message": private},
+                         {"stage": private, "code": private, "message": private}]}
+        (self.pipeline / "run_report.json").write_text(json.dumps(pipeline_report))
+        (model_out / "sweep_summary.json").write_text(json.dumps(
+            {"summaries": [], "audit": {"task_mode": "original_pipeline"}}))
+        consolidate_full_models(model_out)
+        saved = (self.pipeline / "10_report/report_audit.json").read_text()
+        self.assertNotIn(private, saved)
+        results = audit_findings(json.loads(saved))
+        self.assertIn(("Warning", "Inspection intake", "PCI missing, nonnumeric or outside 0–100", 4,
+                       "inspections", "See 01_split/rejected_rows.csv."), results)
+        self.assertIn(("Warning", "04_climate_PCC", "Missing climate observations", 3,
+                       "pairs", "See warnings.csv."), results)
+        self.assertIn(("Error", "04_climate_PCC", "Stage failed", None, "",
+                       "See run_report.json and the stage log."), results)
+        self.assertIn(("Warning", "Pipeline", "Other pipeline warning", None, "", "See warnings.csv."), results)
+        self.assertEqual(len(results), 4)
+
+    def test_study_diagnostics_preserve_counts_units_and_sources(self):
+        audit = {"observations": {"rejected_reasons": {"invalid_date": 5},
+                                  "accounting": {"rejected_rows": 5}, "zero_filled_deduct_cells": 7,
+                                  "invalid_pci_rows_retained": 1,
+                                  "targets": [{"material": "PCC", "target": "level_example",
+                                               "reasons": {"valid": 20, "invalid_family_value": 3}}]},
+                 "climate": {"counts": {"ok": 20, "incomplete_hourly_coverage": 4}},
+                 "excluded_climate_rows": 4, "predictors": [
+                     {"column": "Age", "kind": "numeric", "disposition": "DROP_ALL_MISSING", "invalid_rows": 2},
+                     {"column": "Private", "kind": "numeric", "disposition": "DROP_NOT_REQUESTED", "invalid_rows": 5}]}
+        findings = audit_findings(audit)
+        self.assertEqual(len(findings), 6)
+        self.assertIn(("Warning", "Age", "Invalid covariate values converted to missing", 2,
+                       "inspections", "See covariate_audit.csv."), findings)
+        self.assertEqual({(r[2], r[3], r[4]) for r in findings if r[1] == "Inspection intake"},
+                         {("Invalid inspection date", 5, "inspections"), ("Blank deduct values filled with zero", 7, "cells"),
+                          ("Inspections retained with invalid PCI", 1, "inspections")})
+        self.assertEqual([r[3] for r in findings if r[1] == "Climate"], [4])
+        self.assertIn(("Warning", "PCC · level_example", "Missing or invalid family deduct value", 3,
+                       "inspections", "See observation_audit.json."), findings)
 
     def test_original_outputs_sweep_preserves_targets_plan_weights_and_climate(self):
         with patch("pavement_analytics.study_modeling.candidates", linear_candidates):
