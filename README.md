@@ -145,7 +145,10 @@ severity and RMSE evidence.
 candidate has a development-fitted artifact and holdout predictions; each family
 has independent all-features/nonclimate CV choices and weighted permutation
 explanations. Two-stage explanations also separate occurrence and positive
-severity. Private CSVs and the offline dashboard consolidate these results.
+severity. The offline dashboard opens with feature associations, distributions
+and location counts. It then shows the top five candidate–target combinations,
+their individual feature impacts and every remaining candidate. New comparisons
+save per-candidate permutation results to `candidate_importance.csv`.
 Deduct-level selection uses mean development-CV MAE; signed rate selection uses
 mean development-CV RMSE. Both full-run holdout MAE and RMSE use the saved
 positive inspection-interval weights. Models are selected on development groups

@@ -123,6 +123,24 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(set(importance.loc[importance.family.eq("two_stage"), "metric"]),
                          {"mae", "occurrence_brier", "positive_severity_mae"})
 
+    def test_nonrepresentative_candidates_have_separate_heldout_impacts(self):
+        self.search("all_impacts", ids=["enet_0.01", "enet_0.1"])
+        root = self.root / "all_impacts"
+        scores = pd.read_csv(root / "candidate_comparisons.csv")
+        expected = scores.loc[scores.candidate.ne("median") & scores.comparison_status.eq("completed")]
+        self.assertTrue(expected.importance_status.eq("completed").all())
+        self.assertTrue((~expected.family_selected).any())
+        impacts = pd.read_csv(root / "candidate_importance.csv")
+        keys = ["candidate", "feature_set"]
+        self.assertEqual(set(impacts[keys].itertuples(index=False, name=None)),
+                         set(expected[keys].itertuples(index=False, name=None)))
+        self.assertTrue(impacts.kind.eq("feature").all())
+        self.assertTrue(impacts.metric.eq("mae").all())
+        self.assertTrue(impacts.repeats.eq(5).all())
+        family = pd.read_csv(root / "family_importance.csv")
+        self.assertEqual(set(family[keys].itertuples(index=False, name=None)),
+                         set(expected.loc[expected.family_selected, keys].itertuples(index=False, name=None)))
+
     def test_signed_family_selection_uses_rmse_and_exports_weighted_relative_skills(self):
         table = pd.DataFrame({"row_id": range(120), "group_id": np.repeat([f"SYN{i:03d}" for i in range(12)], 10),
             "rate": np.tile([0.]*9+[-10.], 12), "delta_days": np.ones(120)*365,

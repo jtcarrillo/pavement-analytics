@@ -471,6 +471,10 @@ def enrich(table: pd.DataFrame, config: dict, out: Path,
         audit["counts"] = dict(Counter(record["status"] for record in records))
         audit["eligible_rows"] = sum(record["status"] == "ok" for record in records)
         audit["features"] = features
+        # Preserve source coordinates for private map counts, outside the model feature table.
+        for record, location in zip(records, locations):
+            if location is not None:
+                record["latitude"], record["longitude"] = location
         pd.DataFrame(records).to_csv(out / "climate_rows.csv", index=False)
         write_json(out / "climate_audit.json", audit)
         if not audit["eligible_rows"]:

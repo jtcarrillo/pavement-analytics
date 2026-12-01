@@ -6,6 +6,27 @@ DataRobot service with this package's local training, evaluation and reporting.
 The separate `study` command uses a different inspection-level population and
 lookback exposure contract; it is not required by `full`.
 
+## Version 0.6.2 dashboard
+
+Open `10_report/dashboard.html` in the private full-run directory. The report
+starts with a feature–target association matrix and an expandable numeric
+predictor matrix for each surface. Histograms show numeric distributions,
+category bars show frequencies, and the offline map counts each eligible
+inspection pair once at its source coordinates. The descriptive plots use
+unweighted development and holdout rows together. Site names are omitted.
+The corresponding `study` report counts eligible individual inspections.
+
+The top five entries are fitted candidate–surface–target–predictor-set
+combinations with both holdout errors and a defined development CV skill.
+Skill is one minus candidate CV loss divided by baseline CV loss for the same
+task and predictor set. Deduct tasks use MAE and signed rate tasks use RMSE.
+The remaining entries include constant baselines and unsuccessful attempts.
+Every newly evaluated nonconstant candidate has its own held-out permutation
+importance (five repeats, saved in `candidate_importance.csv`); this adds
+prediction work during comparisons. A failed explanation has an explicit
+status. Family and selected-model exports retain their existing meanings.
+Older comparison tables can display only the explanations originally saved.
+
 ## Version 0.6.1 numerical release notes
 
 Full runs exclude inspection intervals shorter than 365 days from both
@@ -735,6 +756,7 @@ causation. The all/nonclimate comparison includes independent model selection.
 | Private output | Contents |
 |---|---|
 | `candidate_comparisons.csv` | Every CV attempt, final status, parameters, time, support, scores and model path |
+| `candidate_importance.csv` | Individual predictor impact, repeat SD and support for every explained candidate and predictor set |
 | `candidate_predictions.csv` | Holdout predictions and original weights for every completed candidate |
 | `family_summary.csv` | Development-selected representatives, holdout skill, climate ablation and explanation status |
 | `family_importance.csv` | Family and component predictor/block reliance, repeat SD and support flags |

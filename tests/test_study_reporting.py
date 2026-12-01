@@ -74,6 +74,48 @@ class StudyReportingTests(unittest.TestCase):
         self.assertIn('Weighted holdout RMSE', detail)
         self.assertIn('<td>1.414</td>', detail)
 
+    def test_exploration_uses_eligible_rows_once_and_renders_missing_values(self):
+        data = pd.DataFrame({"x": [1, 2, 3, 4], "category": ["<tag>", "A", "A", None],
+                             "level": [4, 3, 2, 1], "constant": [0, 0, 0, 0],
+                             "near_constant": [7., 7., 7., np.nextafter(7., 8.)]})
+        coords = pd.DataFrame({"latitude": [0, 0, 2, 100], "longitude": [3, 3, 4, 4]})
+        build_study_report(self.out, [self.summary], {},
+                           surfaces=[("AC", data, ["x", "category", "near_constant"], ["level", "constant"], coords)])
+        html = (self.out / "dashboard.html").read_text()
+        sections = ["associations", "distributions", "locations", "top-models", "top-impact", "other-models", "insights"]
+        positions = [html.index(f'<section id="{name}">') for name in sections]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('title="4 complete pairs">-1.00<', html)
+        self.assertIn('title="4 complete pairs">—<', html)
+        self.assertIn("3 of 4 modeling rows mapped to 2 distinct locations", html)
+        self.assertIn("1 row lacks valid coordinates", html)
+        self.assertIn("Histogram of constant", html)
+        self.assertIn("&lt;tag&gt;", html)
+        self.assertNotIn("<tag>", html)
+        self.assertIn("3 observed · 1 missing", html)
+
+    def test_top_five_use_cv_skill_and_exact_model_impact_across_predictor_sets(self):
+        rows = [{"candidate": f"model{i}", "family": "elastic_net", "feature_set": "all",
+                 "comparison_status": "completed", "cv_mae_skill": i / 10,
+                 "holdout_rmse": i + 1, "holdout_mae": i} for i in range(6)]
+        rows.append({**rows[-1], "feature_set": "nonclimate", "cv_mae_skill": -.1})
+        pd.DataFrame(rows).to_csv(self.task / "candidate_comparisons.csv", index=False)
+        pd.DataFrame([{**r, "feature": r["candidate"] + "_" + r["feature_set"], "kind": "feature",
+                       "metric": "mae", "importance_mean": .5} for r in rows]).to_csv(
+                           self.task / "candidate_importance.csv", index=False)
+        build_study_report(self.out, [self.summary], {})
+        html = (self.out / "dashboard.html").read_text()
+        top = html.split('<section id="top-models">')[1].split("</section>")[0]
+        impact = html.split('<section id="top-impact">')[1].split("</section>")[0]
+        others = html.split('<section id="other-models">')[1].split("</section>")[0]
+        self.assertEqual(top.count("<tr>"), 6)
+        self.assertLess(top.index("model5"), top.index("model2"))
+        self.assertNotIn("model0", top)
+        self.assertIn("model5_all", impact)
+        self.assertNotIn("model5_nonclimate", impact)
+        self.assertIn("model5_nonclimate", others)
+        self.assertIn("model0_all", others)
+
     def _signed_rate_task(self):
         task = self.out / 'materials/PCC/DetRatePerYear'
         task.mkdir(parents=True)

@@ -339,6 +339,29 @@ def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
     return summaries, audit, sorted(path for path in out.rglob("*") if path.is_file())
 
 
+def _report_surfaces(models, summaries):
+    """Read admitted stage-07 rows; recover coordinates by the saved curated-row key."""
+    for material in sorted({row["material"] for row in summaries}):
+        folder = models.parent / "07_modeling" / "partitioned"
+        table_path = folder / f"{material}.csv"
+        audit_path = folder / f"{material}_feature_audit.csv"
+        if not _header(table_path) or not _header(audit_path):
+            continue
+        feature_audit = _read(audit_path)
+        features = feature_audit.loc[feature_audit.disposition.eq("KEEP"), "column"].tolist()
+        targets = [row.get("original_target") or row["target"] for row in summaries if row["material"] == material]
+        wanted = {*features, *targets, "latitude", "longitude", "_pipeline_model_row"}
+        table = pd.read_csv(table_path, usecols=lambda c: c in wanted, dtype=str, keep_default_na=False)
+        coords = table.reindex(columns=["latitude", "longitude"])
+        curated = models.parent / "06_curated" / f"{material}.csv"
+        if ("_pipeline_model_row" in table and {"latitude", "longitude"} <= set(_header(curated))
+                and not {"latitude", "longitude"} <= set(table)):
+            source = pd.read_csv(curated, usecols=["latitude", "longitude"])
+            positions = pd.to_numeric(table["_pipeline_model_row"], errors="coerce")
+            coords = source.reindex(positions).set_axis(table.index)
+        yield material, table, features, targets, coords
+
+
 def consolidate_full_models(out: Path, summaries: list[dict] | None = None,
                             audit: dict | None = None, report_out: Path | None = None, *,
                             pipeline_report: dict | None = None, qualification_link: bool = False) -> list[Path]:
@@ -355,7 +378,7 @@ def consolidate_full_models(out: Path, summaries: list[dict] | None = None,
     if pipeline_report is not None:
         audit["stages"] = {key: value.get("status") for key, value in pipeline_report.get("stages", {}).items()}
     write_json(report_out / "report_audit.json", audit)
-    build_study_report(report_out, summaries, audit, model_root=out)
+    build_study_report(report_out, summaries, audit, model_root=out, surfaces=_report_surfaces(out, summaries))
     links = []
     if (out / "rate_benchmark.csv").is_file():
         benchmark = quote(Path(os.path.relpath(out / "rate_benchmark.csv", report_out)).as_posix())
@@ -366,9 +389,9 @@ def consolidate_full_models(out: Path, summaries: list[dict] | None = None,
         links.append('<section><h2>Run qualification</h2><p><a href="../11_qualification/qualification.html">Open integrity, saved-model and deployment evidence</a>. Cached ERA5 and observed live downloads are reported separately.</p></section>')
     if links:
         dashboard = report_out / "dashboard.html"
-        html = dashboard.read_text(encoding="utf-8").replace("<footer>", "".join(links) + "<footer>", 1)
+        html = dashboard.read_text(encoding="utf-8").replace("<!-- run report links -->", "".join(links), 1)
         dashboard.write_text(html, encoding="utf-8")
     return [report_out / "report_audit.json", *[report_out / name for name in (
         "dashboard.html", "target_summary.csv", "feature_importance.csv", "model_leaderboard.csv", "predictions.csv",
         "two_stage_predictions.csv", "two_stage_metrics.csv", "candidate_comparisons.csv", "family_summary.csv",
-        "candidate_predictions.csv", "family_importance.csv", "model_runtime.csv")]]
+        "candidate_predictions.csv", "family_importance.csv", "candidate_importance.csv", "model_runtime.csv")]]

@@ -32,7 +32,8 @@ IMPORTANCE_COLUMNS = ["candidate", "family", "feature_set", "feature", "kind", "
 
 def empty_comparisons(out):
     for name, columns in (("candidate_comparisons.csv", COMPARISON_COLUMNS), ("family_summary.csv", FAMILY_COLUMNS),
-                          ("candidate_predictions.csv", PREDICTION_COLUMNS), ("family_importance.csv", IMPORTANCE_COLUMNS)):
+                          ("candidate_predictions.csv", PREDICTION_COLUMNS), ("family_importance.csv", IMPORTANCE_COLUMNS),
+                          ("candidate_importance.csv", IMPORTANCE_COLUMNS)):
         pd.DataFrame(columns=columns).to_csv(Path(out)/name, index=False)
 
 
@@ -57,7 +58,7 @@ def correlated_blocks(development, features, threshold=.8):
     return result
 
 
-def _importance(model, development, heldout, columns, climate, target, weights, seed, row, baseline_prediction):
+def _importance(model, development, heldout, columns, climate, target, weights, seed, row, baseline_prediction, *, family_blocks=True):
     from .study_modeling import _prediction_bundle, _score
     predicted, components = _prediction_bundle(model, heldout[columns])
     y = heldout[target].to_numpy(float)
@@ -71,7 +72,7 @@ def _importance(model, development, heldout, columns, climate, target, weights, 
                 and row["holdout_r2"] > 0 and heldout.group_id.nunique() >= 2)
     losses = {metric: (reference, baseline, reliable)}
     positive = y > 0
-    if components is not None:
+    if components is not None and family_blocks:
         brier = float(np.average((positive-components["p_positive"])**2, weights=weights))
         prior = float(np.average((positive-components["baseline_probability"])**2, weights=weights))
         losses["occurrence_brier"] = (brier, prior, bool(positive.any() and (~positive).any() and brier < prior
@@ -83,9 +84,9 @@ def _importance(model, development, heldout, columns, climate, target, weights, 
                                                         heldout.loc[positive, "group_id"].nunique() >= 2))
     blocks = [(name, "feature", [name]) for name in columns]
     climate = [x for x in climate if x in columns]
-    if climate:
+    if family_blocks and climate:
         blocks.append(("All climate features", "climate_block", climate))
-    for i, block in enumerate(correlated_blocks(development, columns), 1):
+    for i, block in enumerate(correlated_blocks(development, columns) if family_blocks else [], 1):
         blocks.append((f"Correlated block {i}", "correlated_block", block))
     rng = np.random.default_rng(seed+1701)
     orders = [rng.permutation(len(heldout)) for _ in range(5)]
@@ -97,7 +98,7 @@ def _importance(model, development, heldout, columns, climate, target, weights, 
             perturbed.loc[:, block] = heldout.iloc[order][block].to_numpy()
             prediction, components = _prediction_bundle(model, perturbed)
             changes[metric].append(_score(y, prediction, weights)[metric]-reference)
-            if components is not None:
+            if components is not None and family_blocks:
                 changes["occurrence_brier"].append(float(np.average((positive-components["p_positive"])**2,
                                                                                    weights=weights))-losses["occurrence_brier"][0])
                 if positive.any():
@@ -219,24 +220,31 @@ def build_comparisons(out, development, heldout, features, climate, target, seed
             continue
         selected = min(eligible, key=lambda r: (float(r["cv_" + metric]), r["candidate"]))
         selected["family_selected"] = True
-        family_row = dict(selected)
-        families.append(family_row)
-        if selected["candidate"] == baseline_id:
-            selected["importance_status"] = family_row["importance_status"] = "baseline_not_explained"
+        families.append(selected)
+    candidate_importance = []
+    for row in rows:
+        if row["comparison_status"] != "completed":
             continue
-        artifact = joblib.load(out/selected["model_path"])
-        runtime_context(candidate=selected["candidate"], family=family, feature_set=feature_set, phase="family_importance", fold=-1)
+        if row["candidate"] == baseline_id:
+            row["importance_status"] = "baseline_not_explained"
+            continue
+        feature_set = row["feature_set"]
+        artifact = joblib.load(out/row["model_path"])
+        phase = "family_importance" if row["family_selected"] else "candidate_importance"
+        runtime_context(candidate=row["candidate"], family=row["family"], feature_set=feature_set, phase=phase, fold=-1)
         try:
             values = _importance(artifact["estimator"], development, heldout, sets[feature_set], climate, target,
-                                 weights, seed, selected, baseline_prediction)
+                                 weights, seed, row, baseline_prediction, family_blocks=row["family_selected"])
         except Exception as error:
-            selected["importance_status"] = family_row["importance_status"] = "timed_out" if isinstance(error, ModelTimeout) else "failed"
-            selected["importance_error_code"] = family_row["importance_error_code"] = "FAMILY_IMPORTANCE_FAILED"
+            row["importance_status"] = "timed_out" if isinstance(error, ModelTimeout) else "failed"
+            row["importance_error_code"] = phase.upper() + "_FAILED"
             with (out/"comparison_errors.log").open("a") as log:
-                log.write(f"{selected['candidate']} / {feature_set} / importance\n"+traceback.format_exc())
+                log.write(f"{row['candidate']} / {feature_set} / importance\n"+traceback.format_exc())
             continue
-        importance.extend(values)
-        selected["importance_status"] = family_row["importance_status"] = "completed"
+        candidate_importance.extend(v for v in values if v["kind"] == "feature" and v["metric"] == metric)
+        if row["family_selected"]:
+            importance.extend(values)
+        row["importance_status"] = "completed"
     for row in families:
         if row["feature_set"] != "all" or row.get("comparison_status") != "completed":
             continue
@@ -250,6 +258,7 @@ def build_comparisons(out, development, heldout, features, climate, target, seed
     pd.DataFrame(rows, columns=COMPARISON_COLUMNS).to_csv(out/"candidate_comparisons.csv", index=False)
     pd.DataFrame(families, columns=FAMILY_COLUMNS).to_csv(out/"family_summary.csv", index=False)
     pd.DataFrame(predictions, columns=PREDICTION_COLUMNS).to_csv(out/"candidate_predictions.csv", index=False)
+    pd.DataFrame(candidate_importance, columns=IMPORTANCE_COLUMNS).to_csv(out/"candidate_importance.csv", index=False)
     pd.DataFrame(importance, columns=IMPORTANCE_COLUMNS).to_csv(out/"family_importance.csv", index=False)
     return {"comparison_failure_count": sum(r["comparison_status"].startswith(("failed_", "timed_out")) for r in rows),
             "comparison_completed_count": sum(r["comparison_status"] == "completed" for r in rows)}
