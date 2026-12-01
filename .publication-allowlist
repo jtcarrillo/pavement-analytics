@@ -75,6 +75,8 @@ src/pavement_analytics/study_modeling.py
 src/pavement_analytics/synthetic_benchmark.py
 src/pavement_analytics/study_reporting.py
 src/pavement_analytics/report_exploration.py
+src/pavement_analytics/report_audits.py
+src/pavement_analytics/report_model_diagnostics.py
 src/pavement_analytics/world_land.py
 tests/temp_support.py
 tests/test_analysis.py

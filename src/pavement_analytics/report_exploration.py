@@ -138,12 +138,59 @@ def _location_map(locations, total):
     return ''.join(parts)
 
 
-def exploration_sections(surfaces):
+def _blank_values(series):
+    if pd.api.types.is_numeric_dtype(series):
+        return series.isna()
+    return series.isna() | series.astype("string").str.strip().eq("").fillna(False)
+
+
+def _surface_findings(surface, frame, clean, features, targets, coordinates, valid, numeric_features):
+    issues = []
+
+    def warn(scope, finding, count, detail):
+        if count:
+            issues.append(("Warning", scope, finding, int(count), "rows", detail))
+
+    missing_coords = coordinates.apply(_blank_values).any(axis=1)
+    warn(surface, "Missing coordinates", missing_coords.sum(), "At least one coordinate is blank. The map omits these rows.")
+    warn(surface, "Invalid coordinates", (~missing_coords & ~valid).sum(),
+         "A coordinate is nonnumeric, nonfinite or outside the latitude or longitude bounds. The map omits these rows.")
+    for name in [*features, *targets]:
+        is_target = name in targets
+        role = "target" if is_target else "feature"
+        scope = f"{surface} · {name}"
+        raw = frame[name]
+        blank = _blank_values(raw)
+        warn(scope, f"Missing {role} values", blank.sum(),
+             "Blank cells among the eligible rows before target-specific filtering.")
+        values = clean[name]
+        is_pci = name.casefold() in {"pci", "pci_start", "pci_end"}
+        if is_target or is_pci or name in numeric_features or pd.api.types.is_numeric_dtype(values):
+            numeric = pd.to_numeric(raw, errors="coerce")
+            finite = np.isfinite(numeric).fillna(False)
+            warn(scope, "Invalid numeric values", (~blank & ~finite).sum(),
+                 "Populated cells could not be read as finite numbers.")
+            values = numeric[finite]
+            if is_pci:
+                warn(scope, "PCI outside 0–100", (~values.between(0, 100)).sum(),
+                     "Review the pavement condition index in the source inspections.")
+            elif is_target and name != "DetRatePerYear":
+                warn(scope, "Negative deduct total", values.lt(0).sum(),
+                     "Deduct totals must be nonnegative. Signed PCI change is checked separately.")
+        present = values.dropna()
+        if len(present) > 1 and present.nunique() == 1:
+            warn(scope, f"Constant {role}", len(present),
+                 "All observed values on this surface are identical.")
+    return issues
+
+
+def exploration_sections(surfaces, *, findings_by_surface=None, numeric_features=()):
     """Each surface supplies its eligible table, feature names, target names and aligned coordinate rows."""
     matrices, distributions, locations, total = [], [], Counter(), 0
     for surface, frame, features, targets, coords in surfaces:
         total += len(frame)
-        coords = coords.reindex(index=frame.index, columns=["latitude", "longitude"]).apply(pd.to_numeric, errors="coerce")
+        raw_coords = coords.reindex(index=frame.index, columns=["latitude", "longitude"])
+        coords = raw_coords.apply(pd.to_numeric, errors="coerce")
         valid = coords.latitude.between(-90, 90) & coords.longitude.between(-180, 180)
         coords = coords.loc[valid].copy()
         coords.loc[coords.longitude.eq(180), "longitude"] = -180
@@ -152,6 +199,9 @@ def exploration_sections(surfaces):
         clean = FeatureCleaner().fit_transform(frame[fields])
         for target in targets:
             clean[target] = pd.to_numeric(clean[target], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if findings_by_surface is not None and len(frame):
+            findings_by_surface[surface] = _surface_findings(
+                surface, frame, clean, features, targets, raw_coords, valid, numeric_features)
         heading = f'{escape(str(surface))} · {len(frame):,} rows'
         # Only the first surface opens by default to keep navigation short on large runs.
         opened = ' open' if not matrices else ''

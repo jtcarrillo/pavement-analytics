@@ -174,6 +174,10 @@ class CovariateTests(unittest.TestCase):
         self.assertEqual(table.construction.iloc[:2].tolist(), [1, 0])
         self.assertTrue(pd.isna(table["Subgrade Category"].iloc[1]))
         self.assertEqual(audit.loc[audit.column.eq("level_thermal"), "disposition"].iloc[0], "TARGET")
+        invalid = audit.set_index("column").invalid_rows
+        self.assertEqual(invalid["Years since Major   MR"], 2)
+        self.assertEqual(invalid["InspectedArea   (SqFt)"], 1)
+        self.assertEqual(invalid["construction"], 0)
         json.dumps(audit.to_dict("records"), allow_nan=False)
 
     def test_explicit_selection_cannot_admit_unreviewed_predictors(self):

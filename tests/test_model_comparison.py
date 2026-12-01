@@ -13,6 +13,7 @@ from sklearn.base import BaseEstimator, RegressorMixin
 
 from pavement_analytics.io import write_json
 from pavement_analytics.model_comparison import correlated_blocks
+from pavement_analytics.report_model_diagnostics import model_findings
 from pavement_analytics.model_registry import candidate_catalog
 from pavement_analytics.model_runtime import (ModelRuntime, ModelTimeout, check_budget,
     fit_budget, model_options, model_progress_text, runtime_context, sanitize_model_event)
@@ -75,6 +76,36 @@ class FixedSignedPrediction(RegressorMixin, BaseEstimator):
 
     def predict(self, X):
         return np.full(len(X), self.value)
+
+
+class ModelDiagnosticsTests(unittest.TestCase):
+    def test_detailed_statuses_and_overlapping_summary_counts(self):
+        task = {"material": "PCC", "target": "level", "original_target": "Level",
+                "candidate": "selected", "candidate_failure_count": 1, "comparison_failure_count": 2,
+                "candidate_unavailable_count": 1, "importance_status": "failed"}
+        rows = [{"material": "PCC", "target": "Level", "candidate": name, "feature_set": "all",
+                 "comparison_status": comparison, "candidate_status": candidate, "importance_status": impact,
+                 "error_code": "private text"} for name, comparison, candidate, impact in [
+                     ("selected", "completed", "completed", "failed"),
+                     ("first", "failed_fit", "failed_fit", None),
+                     ("second", "timed_out", "completed", None),
+                     ("third", np.nan, "unsupported", None),
+                     ("median", "completed", "completed", "baseline_not_explained"),
+                     ("skipped", "ineligible_target", "ineligible_target", None)]]
+        findings = model_findings([task], rows)
+        self.assertTrue(all(f[1] == "PCC · Level" for f in findings))
+        self.assertEqual({f[2]: (f[0], f[3]) for f in findings}, {
+            "Feature impact failed": ("Error", 1), "Model attempt timed out": ("Error", 1),
+            "Model attempt failed": ("Error", 1), "Model unavailable or unsupported": ("Warning", 1)})
+        self.assertNotIn("private text", str(findings))
+
+    def test_summary_only_failures_and_skipped_tasks(self):
+        task = {"material": "PCC", "target": "level", "status": "insufficient_fold_coverage",
+                "candidate_failure_count": 1, "comparison_failure_count": 3, "importance_status": "timed_out"}
+        findings = model_findings([task], [])
+        self.assertEqual({f[2]: f[3] for f in findings}, {"Feature impact timed out": 1,
+                         "Model failure or timeout": 3, "Model task skipped": 1})
+        self.assertEqual(model_findings([{"material": "AC", "target": "level", "status": "baseline_selected"}], []), [])
 
 
 class ComparisonTests(unittest.TestCase):
