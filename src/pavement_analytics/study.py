@@ -236,7 +236,12 @@ def study(boundary: Boundary, data: Path, options_path: Path | None = None, *,
                            "valid_target_groups": int(subset.loc[np.isfinite(subset[target]), "group_id"].nunique())}
             summaries.append({"material": str(material), **summary})
     write_json(out / "run_report.json", {"slots": summaries, "audit": audit})
-    build_study_report(out, summaries, audit)
+    location_path = out / "climate_rows.csv"
+    locations = (pd.read_csv(location_path).set_index("row_id") if location_path.is_file()
+                 else model_data.set_index("row_id")).reindex(columns=["latitude", "longitude"])
+    surfaces = ((material, block, features, targets, block[["row_id"]].join(locations, on="row_id"))
+                for material, block in model_data.groupby("material", sort=True))
+    build_study_report(out, summaries, audit, surfaces=surfaces)
     write_json(out / "source_manifest.json", {"sources": sources, "location_inputs": location_hashes,
                                              "profile_sha256": profile_hash})
     for path, digest in location_hashes.items():

@@ -12,6 +12,7 @@ import re
 import numpy as np
 import pandas as pd
 
+from .report_exploration import exploration_sections
 from .security import SafeError, reject_links
 from .two_stage import STAGE_PREDICTION_COLUMNS, STAGE_METRIC_COLUMNS
 from .model_comparison import (COMPARISON_COLUMNS, FAMILY_COLUMNS,
@@ -330,8 +331,100 @@ def _coverage(audit: dict, *, has_rate: bool = False, has_deduct: bool = True) -
     return result
 
 
+
+def _model_results(summary, leaders, comparisons, family_importance, candidate_importance, primary_importance):
+    """Index explanations and scores by exact task, model and predictor set, including older runs."""
+    models = {(r["candidate"], r["feature_set"]): r for r in leaders.to_dict("records")}
+    for r in comparisons.to_dict("records"):
+        key = (r["candidate"], r["feature_set"])
+        models[key] = {**models.get(key, {}), **r}
+    metric = summary["importance_metric"]
+    impacts = {}
+    for frame in (family_importance, candidate_importance):
+        if not frame.empty:
+            block = frame.loc[frame.metric.eq(metric) & frame.kind.eq("feature")]
+            impacts.update({key: values for key, values in block.groupby(["candidate", "feature_set"], sort=False)})
+    for feature_set, candidate_col, prefix in [("all", "candidate", "holdout"), ("nonclimate", "nonclimate_candidate", "nonclimate")]:
+        name = summary.get(candidate_col)
+        if not name or pd.isna(name):
+            continue
+        key = (name, feature_set)
+        row = models.setdefault(key, {"candidate": name, "feature_set": feature_set})
+        for loss in ("rmse", "mae"):
+            if _finite(summary.get(prefix + "_" + loss)):
+                row["holdout_" + loss] = summary[prefix + "_" + loss]
+        if feature_set == "all" and not primary_importance.empty:
+            impacts.setdefault(key, primary_importance)
+    baseline = "mean" if _is_signed_rate(summary) else "median"
+    for key, row in models.items():
+        name, feature_set = key
+        skill = row.get("cv_" + metric + "_skill")
+        if not _finite(skill):
+            reference = models.get((baseline, feature_set), {}).get("cv_" + metric)
+            value = row.get("cv_" + metric)
+            if _finite(value) and _finite(reference) and float(reference) > 0:
+                skill = 1 - float(value) / float(reference)
+        yield {**row, "material": summary["material"], "target": _target_label(summary),
+               "units": summary["target_units"], "metric": metric, "skill": skill, "is_baseline": name == baseline,
+               "impact": impacts.get(key, pd.DataFrame())}
+
+
+def _ranked_models(rows):
+    def eligible(row):
+        return (not row["is_baseline"] and _finite(row["skill"]) and _finite(row.get("holdout_mae"))
+                and _finite(row.get("holdout_rmse")) and row.get("comparison_status", "completed") == "completed")
+
+    ranked = sorted(rows, key=lambda r: (not eligible(r), -float(r["skill"]) if _finite(r["skill"]) else np.inf,
+                                          r["material"], r["target"], r["candidate"], r["feature_set"]))
+    top = [r for r in ranked if eligible(r)][:5]
+    headers = ["Surface", "Target", "Model", "Predictors", "CV skill", "Holdout RMSE", "Holdout MAE", "Units"]
+
+    def cells(row):
+        return [row["material"], row["target"], row["candidate"], row["feature_set"],
+                _percent(row["skill"]), _number(row.get("holdout_rmse")), _number(row.get("holdout_mae")), row["units"]]
+
+    def title(row):
+        return _text(" · ".join([row["material"], row["target"], row["candidate"], row["feature_set"]]))
+
+    def impact(row):
+        if row["is_baseline"]:
+            return '<p>Constant baseline prediction. It uses no features.</p>'
+        if row["impact"].empty:
+            status = row.get("importance_status")
+            return '<p class="empty">Feature impact unavailable' + (f' ({_text(status)})' if pd.notna(status) else '') + '.</p>'
+        estimates = row["impact"]
+        support_col = "heuristic_support" if "heuristic_support" in estimates else "reliable"
+        notice = ('<p class="caption">Exploratory ranking. The model did not meet the holdout support '
+                  'and improvement criteria.</p>' if support_col in estimates
+                  and not estimates[support_col].map(_true).all() else '')
+        return notice + _importance_chart(estimates, metric=row["metric"])
+
+    overview = ('<p>Ranked by development cross-validation skill, the fractional error reduction against the '
+                'same target’s constant baseline. Deduct targets use MAE and signed PCI rates use RMSE. '
+                'Each entry is a model, surface, target and predictor set. Holdout errors use the original units.</p>')
+    overview += (_table(headers, [cells(r) for r in top]) if top else
+                 '<p class="empty">No fitted candidate has both holdout errors and a defined CV skill.</p>')
+    impacts = ''.join('<article><h3>' + title(r) + '</h3>' + impact(r) + '</article>' for r in top)
+    remaining = ranked[len(top):]
+    other = {}
+    for row in remaining:
+        status = row.get("comparison_status") or row.get("candidate_status")
+        if pd.isna(status):
+            status = "Evaluated on holdout" if _finite(row.get("holdout_rmse")) else "Holdout unavailable"
+        group = other.setdefault((row["material"], row["target"]), [])
+        group.append('<details><summary>' + _text(row["candidate"] + " · " + row["feature_set"]) + ' · RMSE ' + _number(row.get("holdout_rmse"))
+                     + ' · MAE ' + _number(row.get("holdout_mae")) + ' ' + _text(row["units"]) + '</summary>'
+                     + _table(["Status", "CV RMSE", "CV MAE"], [[str(status), _number(row.get("cv_rmse")),
+                                                                _number(row.get("cv_mae"))]])
+                     + impact(row) + '</details>')
+    return (overview, '<div class="charts">' + impacts + '</div>' if impacts else '<p>No ranked models.</p>',
+            ''.join(f'<details><summary>{_text(surface)} · {_text(target)} ({len(items)} entries)</summary>'
+                    + ''.join(items) + '</details>' for (surface, target), items in sorted(other.items()))
+            or '<p>No additional model attempts.</p>')
+
+
 def build_study_report(out: Path, summaries: list[dict], audit: dict,
-                       model_root: Path | None = None) -> None:
+                       model_root: Path | None = None, *, surfaces=()) -> None:
     """Consolidate model tables and write a self-contained private HTML report."""
     out = Path(out)
     reject_links(out)
@@ -342,10 +435,11 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
     if not model_root.is_dir():
         raise SafeError("REPORT_MODEL_DIRECTORY_REQUIRED")
     seen, records, importance_tables, prediction_tables, leader_tables, cards = set(), [], [], [], [], []
+    model_rows = []
     stage_prediction_tables, stage_metric_tables = [], []
     comparison_specs = {"candidate_comparisons.csv": COMPARISON_COLUMNS, "family_summary.csv": FAMILY_COLUMNS,
         "candidate_predictions.csv": CANDIDATE_PREDICTION_COLUMNS, "family_importance.csv": FAMILY_IMPORTANCE_COLUMNS,
-        "model_runtime.csv": TIMING_COLUMNS}
+        "candidate_importance.csv": FAMILY_IMPORTANCE_COLUMNS, "model_runtime.csv": TIMING_COLUMNS}
     comparison_tables = {name: [] for name in comparison_specs}
     for summary in summaries:
         material, target = str(summary.get("material", "")), str(summary.get("target", ""))
@@ -390,6 +484,9 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
             importance["baseline_relative_importance"] = (
                 pd.to_numeric(importance.importance_mean, errors="coerce") / float(denominator)
                 if _finite(denominator) and float(denominator) > 0 else np.nan)
+        model_rows.extend(_model_results(row, leaders, task_comparisons["candidate_comparisons.csv"],
+                                         task_comparisons["family_importance.csv"], task_comparisons["candidate_importance.csv"],
+                                         importance))
         reliable = _true(row.get("importance_reliable"))
         label = _target_label(row)
         detail = '<section class="target"><h2>' + _text(material + ' · ' + label) + '</h2>'
@@ -587,14 +684,28 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
 :root{color-scheme:light;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c3048;background:#edf2f6}
 body{margin:0 auto;padding:28px;max-width:1250px;line-height:1.55}h1{font-size:2rem;margin:0}h2{font-size:1.35rem;line-height:1.3}h3{font-size:1.05rem}p{margin:.8rem 0}
 header{padding:12px 0 26px}section{background:white;border:1px solid #d9e4ee;border-radius:12px;padding:22px;margin-bottom:22px}a{color:#066f80}nav{display:flex;flex-wrap:wrap;gap:16px}.caption,.empty{font-size:.86rem;color:#51657c}.notice{background:#fff6e6;border-left:4px solid #bc7b13;padding:10px 14px}.badge{display:inline-block;border-radius:5px;background:#e9f0f6;padding:3px 8px}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{padding:9px;text-align:left;vertical-align:top;border-bottom:1px solid #e0e8ef;overflow-wrap:anywhere}th{background:#f0f5f8;font-weight:650}tbody tr:nth-child(even){background:#f8fafc}.charts{display:grid;grid-template-columns:1fr 1fr;gap:28px}svg{width:100%;height:auto}svg text{font-family:inherit;font-size:12px}summary{cursor:pointer;font-weight:650;margin:14px 0}footer{font-size:.84rem;color:#51657c}
+.matrix{max-height:32rem;overflow:auto}.matrix th{position:sticky;top:0;z-index:1}.matrix th:first-child{left:0;z-index:2}.matrix td,.matrix th{min-width:4rem;text-align:center}.matrix th:first-child{min-width:10rem;text-align:left}.distributions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px}figure{min-width:0;margin:0;border:1px solid #d9e4ee;border-radius:8px;padding:12px}figure strong,figure small{display:block;overflow-wrap:anywhere}small{color:#51657c}.freq span{display:block;background:#16827d;height:6px}.freq{font-size:.82rem}.location-map{max-height:36rem}.charts>*{min-width:0}.matrix td{font-variant-numeric:tabular-nums}details>summary{overflow-wrap:anywhere}
 @media(max-width:760px){body{padding:12px}section{padding:14px}.charts{grid-template-columns:1fr}table{font-size:.8rem}}
 @media print{@page{size:landscape;margin:12mm}body{max-width:none;padding:0;background:white;font-size:10pt}section{border-radius:0;padding:10pt;margin:0 0 12pt;break-inside:auto}h1,h2,h3{break-after:avoid}.target{break-before:page}.charts{grid-template-columns:1fr 1fr;gap:16pt}.charts>div{break-inside:avoid}svg{max-height:155mm}table{font-size:8pt;table-layout:fixed}th,td{padding:5pt}thead{display:table-header-group}tr{break-inside:avoid}.table-wrap{overflow:visible}details>*{display:block}summary{display:none}nav{display:none}a{color:inherit;text-decoration:none}}
 </style></head><body><header><h1>Deduct predictability study</h1>
 <p>Observed family totals · grouped validation · climate and available covariates</p>
-<nav aria-label="Download complete results"><a href="target_summary.csv">Target summary CSV</a><a href="feature_importance.csv">Feature importance CSV</a><a href="model_leaderboard.csv">Model comparisons CSV</a><a href="predictions.csv">Predictions CSV</a><a href="family_summary.csv">Family comparisons CSV</a><a href="family_importance.csv">Family explanations CSV</a><a href="candidate_comparisons.csv">All candidate scores CSV</a><a href="candidate_predictions.csv">All candidate predictions CSV</a><a href="model_runtime.csv">Runtime CSV</a><a href="two_stage_metrics.csv">Two-stage metrics CSV</a><a href="two_stage_predictions.csv">Two-stage components CSV</a></nav></header>'''
+<nav aria-label="Download complete results"><a href="target_summary.csv">Target summary CSV</a><a href="feature_importance.csv">Feature importance CSV</a><a href="model_leaderboard.csv">Model comparisons CSV</a><a href="predictions.csv">Predictions CSV</a><a href="family_summary.csv">Family comparisons CSV</a><a href="candidate_importance.csv">Candidate feature impact CSV</a><a href="family_importance.csv">Family explanations CSV</a><a href="candidate_comparisons.csv">All candidate scores CSV</a><a href="candidate_predictions.csv">All candidate predictions CSV</a><a href="model_runtime.csv">Runtime CSV</a><a href="two_stage_metrics.csv">Two-stage metrics CSV</a><a href="two_stage_predictions.csv">Two-stage components CSV</a></nav></header>'''
     if has_rate:
         html = html.replace('Deduct predictability study', 'Pavement target predictability study')
         subtitle = 'Signed PCI rate and observed family totals' if has_deduct else 'Signed PCI rate'
         html = html.replace('Observed family totals ·', subtitle + ' ·')
-    html += main + '<footer>This report is self-contained and makes no network requests. Outputs remain in the private run directory.</footer></body></html>'
+    sections = [
+        ("associations", "Feature associations"), ("distributions", "Feature and target distributions"),
+        ("locations", "Data points by location"), ("top-models", "Top five models"),
+        ("top-impact", "Feature impact for the top five models"), ("other-models", "All other models"),
+        ("insights", "Additional insights and visualizations")]
+    navigation = '<nav aria-label="Report sections">' + ''.join(
+        f'<a href="#{key}">{name}</a>' for key, name in sections) + '</nav>'
+    start = html.index('<nav aria-label="Download')
+    downloads = html[start:html.index('</nav>', start) + 6]
+    html = html[:start] + navigation + '</header><main>'
+    bodies = [*exploration_sections(surfaces), *_ranked_models(model_rows), main + "<!-- run report links -->" + downloads]
+    for (key, heading), body in zip(sections, bodies):
+        html += f'<section id="{key}"><h2>{heading}</h2>{body}</section>'
+    html += '</main>' + '<footer>This report is self-contained and makes no network requests. Outputs remain in the private run directory.</footer></body></html>'
     _path(out, "dashboard.html").write_text(html, encoding="utf-8")
