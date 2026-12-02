@@ -6,7 +6,7 @@ DataRobot service with this package's local training, evaluation and reporting.
 The separate `study` command uses a different inspection-level population and
 lookback exposure contract; it is not required by `full`.
 
-## Version 0.6.2 dashboard
+## Material-specific dashboard
 
 Open `10_report/dashboard.html` in the private full-run directory. The report
 starts with a feature–target association matrix and an expandable numeric
@@ -16,7 +16,14 @@ inspection pair once at its source coordinates. The descriptive plots use
 unweighted development and holdout rows together. Site names are omitted.
 The corresponding `study` report counts eligible individual inspections.
 
-The top five entries are fitted candidate–surface–target–predictor-set
+Choose a pavement material once to filter every analysis view. The section menu
+opens one view at a time, and the errors and warnings shortcut stays visible.
+Run-wide diagnostics and exports are labeled separately. Each regional map
+uses equal-size markers and the same count-to-color legend. The target
+dictionary lists contributing deduct codes, source inspection headers and the
+computed model column, including the inputs to the signed PCI rate.
+
+Within each material, the top five entries are fitted candidate–target–predictor-set
 combinations with both holdout errors and a defined development CV skill.
 Skill is one minus candidate CV loss divided by baseline CV loss for the same
 task and predictor set. Deduct tasks use MAE and signed rate tasks use RMSE.
@@ -27,7 +34,21 @@ prediction work during comparisons. A failed explanation has an explicit
 status. Family and selected-model exports retain their existing meanings.
 Older comparison tables can display only the explanations originally saved.
 
-The final **Errors and warnings** section combines saved pipeline warnings,
+Use **All other models** to select a target and a candidate/predictor set. A
+regression lift chart sorts predictions from low to high and plots mean observed
+and predicted values within up to 20 bins, keeping ties together. The chart
+labels its evaluation partition. Out-of-fold predictions take priority, with a
+holdout fallback when the corresponding saved outputs are available. Use the
+separate observed-versus-predicted scatter to inspect individual misses.
+
+**Model report card** compares candidates across targets using baseline-relative
+skill and scored-target counts. **How to read the scores** compares weighted
+MAE, RMSE and R² with the rate baseline and observed spread and shows the share
+within one and two PCI points/year. **Additional insights** explains feature
+admission and held-out permutation impacts. **Climate calculations** gives the
+recorded feature names, units, time windows and equations for the active mode.
+
+The final **Errors and warnings** section groups findings by severity and subject. It combines saved pipeline warnings,
 model evaluation failures, and field checks over the available modeling rows.
 Each finding identifies its scope, count and unit. A row can have more than one
 finding. The map omits rows with incomplete or invalid coordinates. Negative
@@ -682,6 +703,22 @@ do not establish prospective forecast accuracy unless all predictors satisfy
 the intended prediction-date availability rule.
 
 ## Resume and diagnostics
+
+To open the current dashboard layout for a completed full run, use the original
+run directory (the one containing `full_result.json`):
+
+```bash
+pavement report "/path/to/existing/private/run" --open
+```
+
+This reads the saved model predictions, feature audits and pipeline tables.
+It prints the path to a new `pavement-report-…/dashboard.html` beside the run.
+The original run and checkpoints are preserved. There is no retraining or ERA5
+download. Charts that need an artifact missing from an older run show their
+available coverage. A standalone copy of an old dashboard lacks the tables
+needed by this command.
+
+To continue an interrupted run:
 
 ```bash
 pavement full --workspace "/path/to/existing/private/run" --resume --open

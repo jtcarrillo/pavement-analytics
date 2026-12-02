@@ -387,13 +387,18 @@ def consolidate_full_models(out: Path, summaries: list[dict] | None = None,
     write_json(report_out / "report_audit.json", audit)
     build_study_report(report_out, summaries, audit, model_root=out, surfaces=_report_surfaces(out, summaries))
     links = []
+    for link_source in ("rate_benchmark.csv", "rate_interval_diagnostics.csv"):
+        reject_links(out / link_source)
     if (out / "rate_benchmark.csv").is_file():
         benchmark = quote(Path(os.path.relpath(out / "rate_benchmark.csv", report_out)).as_posix())
-        intervals = quote(Path(os.path.relpath(out / "rate_interval_diagnostics.csv", report_out)).as_posix())
-        links.append(f'<section><h2>Compare PCI deterioration runs</h2><p><a href="{benchmark}">Evaluation fingerprints by surface and partition</a> · '
-                     f'<a href="{intervals}">Errors and coverage by inspection interval</a></p></section>')
+        benchmark_links = [f'<a href="{benchmark}">Evaluation fingerprints by surface and partition</a>']
+        if (out / "rate_interval_diagnostics.csv").is_file():
+            intervals = quote(Path(os.path.relpath(out / "rate_interval_diagnostics.csv", report_out)).as_posix())
+            benchmark_links.append(f'<a href="{intervals}">Errors and coverage by inspection interval</a>')
+        links.append('<section><h2>Compare PCI deterioration runs</h2><p>' + ' · '.join(benchmark_links) + '</p></section>')
     if qualification_link:
-        links.append('<section><h2>Run qualification</h2><p><a href="../11_qualification/qualification.html">Open integrity, saved-model and deployment evidence</a>. Cached ERA5 and observed live downloads are reported separately.</p></section>')
+        qualification = quote(Path(os.path.relpath(out.parent / "11_qualification/qualification.html", report_out)).as_posix())
+        links.append(f'<section><h2>Run qualification</h2><p><a href="{qualification}">Open integrity, saved-model and deployment evidence</a>. Cached ERA5 and observed live downloads are reported separately.</p></section>')
     if links:
         dashboard = report_out / "dashboard.html"
         html = dashboard.read_text(encoding="utf-8").replace("<!-- run report links -->", "".join(links), 1)
@@ -402,3 +407,43 @@ def consolidate_full_models(out: Path, summaries: list[dict] | None = None,
         "dashboard.html", "target_summary.csv", "feature_importance.csv", "model_leaderboard.csv", "predictions.csv",
         "two_stage_predictions.csv", "two_stage_metrics.csv", "candidate_comparisons.csv", "family_summary.csv",
         "candidate_predictions.csv", "family_importance.csv", "candidate_importance.csv", "model_runtime.csv")]]
+
+
+def rebuild_full_report(workspace: Path) -> Path:
+    """Read completed local stages and atomically publish a sibling report directory."""
+    import contextlib
+    import traceback
+    from .autorun import external_path
+    from .security import refuse_public_execution
+
+    refuse_public_execution()
+    public = source_root()
+    run = external_path(workspace, public)
+    boundary = Boundary(public, run)  # Opening the original run must not chmod or create it.
+    marker = boundary.output("full_result.json")
+    run_report = boundary.path("pipeline/run_report.json")
+    sweep = boundary.path("pipeline/09_local_models/sweep_summary.json")
+    if not all(path.is_file() for path in (marker, run_report, sweep)):
+        raise SafeError("REPORT_REQUIRES_COMPLETED_FULL_RUN")
+    pipeline = read_json(run_report)
+    if (read_json(marker).get("status") != "completed"
+            or pipeline.get("status") not in {"completed", "completed_with_warnings"}):
+        raise SafeError("REPORT_REQUIRES_COMPLETED_FULL_RUN")
+    qualification = boundary.path("pipeline/11_qualification/qualification.html")
+    destination = run.parent / ("pavement-report-" + uuid.uuid4().hex)
+    with tempfile.TemporaryDirectory(dir=run.parent, prefix=".pavement-report-") as temporary:
+        staging = Path(temporary)
+        log = staging / "runtime.log"
+        try:
+            with log.open("w", encoding="utf-8") as stream, contextlib.redirect_stderr(stream), contextlib.redirect_stdout(stream):
+                consolidate_full_models(sweep.parent, report_out=staging, pipeline_report=pipeline,
+                                        qualification_link=qualification.is_file())
+        except SafeError:
+            raise
+        except Exception:
+            with log.open("a", encoding="utf-8") as stream:
+                traceback.print_exc(file=stream)
+            log.rename(destination.with_suffix(".log"))
+            raise SafeError("REPORT_REBUILD_FAILED_CHECK_PRIVATE_REPORT_LOG_BESIDE_RUN") from None
+        staging.rename(destination)
+    return destination / "dashboard.html"

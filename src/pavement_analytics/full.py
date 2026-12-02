@@ -259,7 +259,9 @@ def prepare_full(boundary: Boundary, data: Path, config_path: Path | None = None
         setup["column_mapping"].append(column_audit)
         chosen = column_map(list(frame), source_options.get("columns", {}), diagnostics=column_audit)
         expected = {CANONICAL[role]: name for role, name in chosen.items() if role in CANONICAL}
-        frame = frame.rename(columns=normalization_map(list(frame), expected))
+        rename = normalization_map(list(frame), expected)
+        original_headers = {header: rename.get(header, header) for header in frame}
+        frame = frame.rename(columns=rename)
         date_audit = {"original_filename": source.name, "mode": "explicit" if explicit_format else "automatic"}
         setup["date_parsing"].append(date_audit)
         if explicit_format:
@@ -273,6 +275,7 @@ def prepare_full(boundary: Boundary, data: Path, config_path: Path | None = None
         checksums[str(output)] = sha256(output)
         source_report = {"original_path": str(source), "snapshot": str(snapshot),
                          "normalized": str(output), "rows": len(frame),
+                         "normalization_mapping": original_headers,
                          "observed_deduct_columns": [c for c in frame if c.endswith(" deduct")],
                          "location_path": None, "location_status": "unmapped"}
         setup["sources"].append(source_report)

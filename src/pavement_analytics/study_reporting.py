@@ -6,14 +6,18 @@ in the private CSV exports and are not displayed in the HTML dashboard.
 from __future__ import annotations
 
 from html import escape
+import json
 from pathlib import Path
 import re
 
 import numpy as np
 import pandas as pd
 
-from .report_audits import audit_findings
-from .report_model_diagnostics import model_findings
+from .report_diagnostics import diagnostics_panels
+from .report_guide import SIGNED_PREDICTOR_GUIDE, climate_guide, feature_guide, score_guide
+from .report_targets import target_catalog, target_dictionary_html, target_labels
+from .report_lift import lift_chart, prediction_curves
+from .report_navigation import picker, render_dashboard
 from .report_exploration import exploration_sections
 from .security import SafeError, reject_links
 from .two_stage import STAGE_PREDICTION_COLUMNS, STAGE_METRIC_COLUMNS
@@ -81,7 +85,7 @@ def _true(value) -> bool:
 
 
 def _target_label(row: dict) -> str:
-    original = row.get("original_target")
+    original = row.get("display_target") or row.get("original_target")
     return original if isinstance(original, str) and original else str(row.get("target", ""))
 
 
@@ -334,7 +338,7 @@ def _coverage(audit: dict, *, has_rate: bool = False, has_deduct: bool = True) -
 
 
 
-def _model_results(summary, leaders, comparisons, family_importance, candidate_importance, primary_importance):
+def _model_results(summary, leaders, comparisons, family_importance, candidate_importance, primary_importance, curves):
     """Index explanations and scores by exact task, model and predictor set, including older runs."""
     models = {(r["candidate"], r["feature_set"]): r for r in leaders.to_dict("records")}
     for r in comparisons.to_dict("records"):
@@ -366,27 +370,32 @@ def _model_results(summary, leaders, comparisons, family_importance, candidate_i
             value = row.get("cv_" + metric)
             if _finite(value) and _finite(reference) and float(reference) > 0:
                 skill = 1 - float(value) / float(reference)
-        yield {**row, "material": summary["material"], "target": _target_label(summary),
+        baseline_loss = summary.get("baseline_" + metric)
+        holdout_skill = row.get(metric + "_skill")
+        if not _finite(holdout_skill) and _finite(row.get("holdout_" + metric)) and _finite(baseline_loss) and baseline_loss > 0:
+            holdout_skill = 1 - row["holdout_" + metric] / baseline_loss
+        raw_target = summary.get("original_target")
+        yield {**row, "material": summary["material"],
+               "target": raw_target if isinstance(raw_target, str) and raw_target else summary["target"],
+               "display_target": _target_label(summary), "curve": curves.get(key), "holdout_skill": holdout_skill,
                "units": summary["target_units"], "metric": metric, "skill": skill, "is_baseline": name == baseline,
                "impact": impacts.get(key, pd.DataFrame())}
 
 
 def _ranked_models(rows):
+    """Rank model/target/predictor-set entries within the material supplied by the caller."""
     def eligible(row):
         return (not row["is_baseline"] and _finite(row["skill"]) and _finite(row.get("holdout_mae"))
                 and _finite(row.get("holdout_rmse")) and row.get("comparison_status", "completed") == "completed")
 
     ranked = sorted(rows, key=lambda r: (not eligible(r), -float(r["skill"]) if _finite(r["skill"]) else np.inf,
-                                          r["material"], r["target"], r["candidate"], r["feature_set"]))
+                                          r["target"], r["candidate"], r["feature_set"]))
     top = [r for r in ranked if eligible(r)][:5]
-    headers = ["Surface", "Target", "Model", "Predictors", "CV skill", "Holdout RMSE", "Holdout MAE", "Units"]
+    headers = ["Target", "Model", "Predictors", "CV skill", "Holdout RMSE", "Holdout MAE", "Units"]
 
     def cells(row):
-        return [row["material"], row["target"], row["candidate"], row["feature_set"],
+        return [row["display_target"], row["candidate"], row["feature_set"],
                 _percent(row["skill"]), _number(row.get("holdout_rmse")), _number(row.get("holdout_mae")), row["units"]]
-
-    def title(row):
-        return _text(" · ".join([row["material"], row["target"], row["candidate"], row["feature_set"]]))
 
     def impact(row):
         if row["is_baseline"]:
@@ -401,51 +410,175 @@ def _ranked_models(rows):
                   and not estimates[support_col].map(_true).all() else '')
         return notice + _importance_chart(estimates, metric=row["metric"])
 
-    overview = ('<p>Ranked by development cross-validation skill, the fractional error reduction against the '
-                'same target’s constant baseline. Deduct targets use MAE and signed PCI rates use RMSE. '
-                'Each entry is a model, surface, target and predictor set. Holdout errors use the original units.</p>')
-    overview += (_table(headers, [cells(r) for r in top]) if top else
-                 '<p class="empty">No fitted candidate has both holdout errors and a defined CV skill.</p>')
-    impacts = ''.join('<article><h3>' + title(r) + '</h3>' + impact(r) + '</article>' for r in top)
-    remaining = ranked[len(top):]
-    other = {}
-    for row in remaining:
+    def diagnostics(row):
         status = row.get("comparison_status") or row.get("candidate_status")
         if pd.isna(status):
             status = "Evaluated on holdout" if _finite(row.get("holdout_rmse")) else "Holdout unavailable"
-        group = other.setdefault((row["material"], row["target"]), [])
-        group.append('<details><summary>' + _text(row["candidate"] + " · " + row["feature_set"]) + ' · RMSE ' + _number(row.get("holdout_rmse"))
-                     + ' · MAE ' + _number(row.get("holdout_mae")) + ' ' + _text(row["units"]) + '</summary>'
-                     + _table(["Status", "CV RMSE", "CV MAE"], [[str(status), _number(row.get("cv_rmse")),
-                                                                _number(row.get("cv_mae"))]])
-                     + impact(row) + '</details>')
-    return (overview, '<div class="charts">' + impacts + '</div>' if impacts else '<p>No ranked models.</p>',
-            ''.join(f'<details><summary>{_text(surface)} · {_text(target)} ({len(items)} entries)</summary>'
-                    + ''.join(items) + '</details>' for (surface, target), items in sorted(other.items()))
-            or '<p>No additional model attempts.</p>')
+        scores = _table(["Status", "CV RMSE", "CV MAE", "Holdout RMSE", "Holdout MAE", "Units"], [
+            [status, _number(row.get("cv_rmse")), _number(row.get("cv_mae")), _number(row.get("holdout_rmse")),
+             _number(row.get("holdout_mae")), row["units"]]])
+        return scores + '<div class="charts"><div><h3>Feature impact</h3>' + impact(row) + '</div><div>' + lift_chart(
+            row["curve"], row["units"]) + '</div></div>'
+
+    overview = ('<p>Ranked within this pavement type by development cross-validation skill, the fractional error '
+                'reduction against the same target’s constant baseline. Deduct targets use MAE and signed PCI '
+                'rates use RMSE. Each entry is one model, target and predictor set.</p>')
+    overview += (_table(headers, [cells(r) for r in top]) if top else
+                 '<p class="empty">No fitted candidate has both holdout errors and a defined CV skill.</p>')
+    top_details = picker("Model and target", [
+        (" · ".join((r["candidate"], r["display_target"], r["feature_set"])), diagnostics(r)) for r in top
+    ]) if top else '<p>No ranked models.</p>'
+    others = {}
+    for row in ranked[len(top):]:
+        others.setdefault(row["display_target"], []).append(row)
+    choices = []
+    for target, group in sorted(others.items()):
+        entries = [(r["candidate"] + " · " + r["feature_set"], diagnostics(r))
+                   for r in sorted(group, key=lambda r: (r["candidate"], r["feature_set"]))]
+        choices.append((target, picker("Model", entries)))
+    return overview, top_details, picker("Target", choices) if choices else '<p>No additional model attempts.</p>'
 
 
-def _errors_and_warnings(audit, summaries, models, findings_by_surface):
-    findings = audit_findings(audit) + model_findings(summaries, models)
-    for entries in findings_by_surface.values():
-        findings.extend(entries)
-    expected = {row["material"] for row in summaries}
-    missing = sorted(expected - findings_by_surface.keys())
-    notes = []
-    if missing or not findings_by_surface:
-        coverage = " for " + _text(", ".join(missing)) if missing else ""
-        notes.append(f'<p class="caption">Row-level checks unavailable{coverage}. '
-                     'This report shows the diagnostics available in the saved run.</p>')
-    if audit.get("task_mode") == "original_pipeline" and "pipeline_warnings" not in audit:
-        notes.append('<p class="caption">Original pipeline warning log unavailable.</p>')
-    if not findings:
-        return '<p>No errors or warnings were found in the available checks.</p>' + ''.join(notes)
-    findings.sort(key=lambda row: (row[0] != "Error", row[1], row[2]))
-    rows = [[severity, scope, issue, _number(count, 0), unit, detail]
-            for severity, scope, issue, count, unit, detail in findings]
-    notes.append('<p>Counts apply to each finding. A record can appear in more than one row. '
-                 'A dash means the run did not record a count.</p>')
-    return ''.join(notes) + _table(["Severity", "Scope", "Finding", "Count", "Unit", "Details"], rows)
+def _model_report_card(rows):
+    """Compare each exact candidate across targets without averaging errors with different units."""
+    if not rows:
+        return '<p class="empty">No model attempts were recorded for this material.</p>'
+    choices = []
+    for feature_set in sorted({row["feature_set"] for row in rows}):
+        groups = {}
+        targets = set()
+        for row in rows:
+            if row["feature_set"] == feature_set:
+                groups.setdefault(row["candidate"], []).append(row)
+                targets.add(row["target"])
+        entries, scored_models = [], []
+        for model, attempts in groups.items():
+            evaluated = [r for r in attempts if _finite(r["holdout_skill"])
+                         and _finite(r.get("holdout_" + r["metric"]))
+                         and r.get("comparison_status", "completed") == "completed"]
+            evaluated.sort(key=lambda r: (-r["holdout_skill"], r["target"]))
+            gains = [r["holdout_skill"] for r in evaluated]
+            median = float(np.median(gains)) if gains else None
+            def describe(r):
+                return r["display_target"] + " (" + _percent(r["holdout_skill"]) + ")"
+            entries.append((median, [model, str(len(evaluated)) + " / " + str(len(targets)),
+                str(sum(g > 0 for g in gains)), _percent(median),
+                describe(evaluated[0]) if gains else "—", describe(evaluated[-1]) if gains else "—"]))
+            if gains and not all(r["is_baseline"] for r in attempts):
+                scored_models.append((model, median, {r["target"]: r["holdout_skill"] for r in evaluated}))
+        entries.sort(key=lambda e: (e[0] is None, -(e[0] or 0), e[1][0]))
+        insight = ""
+        scored_models.sort(key=lambda item: (-len(item[2]), -item[1], item[0]))
+        if len(scored_models) >= 2:
+            (first, _, first_scores), (second, _, second_scores) = scored_models[:2]
+            common = sorted(first_scores.keys() & second_scores.keys())
+            if common:
+                differences = [first_scores[key] - second_scores[key] for key in common]
+                wins = sum(d > 1e-12 for d in differences)
+                ties = sum(abs(d) <= 1e-12 for d in differences)
+                insight = (f'<p>Among learned models, {_text(first)} and {_text(second)} lead by target coverage '
+                           f'and then median skill. On {len(common)} shared targets, {_text(first)} had lower '
+                           f'holdout error on {wins}, tied on {ties}, and higher error on {len(common)-wins-ties}.</p>')
+        table = _table(["Model", "Targets scored / available", "Targets beating baseline", "Median holdout skill",
+                        "Largest skill", "Smallest skill"], [entry for _, entry in entries])
+        choices.append((feature_set, insight + table))
+    return ('<p>Each target gets one vote. Positive skill means lower holdout error than its training baseline. '
+            'Deducts use MAE and signed PCI rate uses RMSE. Check target coverage before comparing medians. '
+            'Differences across model families describe predictive performance on these airfields.</p>'
+            + picker("Predictor set", choices))
+
+
+def _column_labels(value, names):
+    """Display source labels for a saved JSON list of permuted columns."""
+    try:
+        fields = json.loads(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not isinstance(fields, list):
+        return str(value)
+    return ", ".join(str(names.get(field, field)) for field in fields if isinstance(field, str))
+
+
+def _display_features(frame, names):
+    if frame.empty or "feature" not in frame or not names:
+        return frame
+    return frame.assign(feature=frame.feature.map(lambda field: names.get(field, field)))
+
+
+DOWNLOADS = '<nav aria-label="Download complete results">' + ' '.join(
+    f'<a href="{name}.csv">{label} CSV</a>' for name, label in (
+        ("target_summary", "Target summary"), ("feature_importance", "Feature importance"),
+        ("model_leaderboard", "Model comparisons"), ("predictions", "Predictions"),
+        ("family_summary", "Family comparisons"), ("candidate_importance", "Candidate feature impact"),
+        ("family_importance", "Family explanations"), ("candidate_comparisons", "All candidate scores"),
+        ("candidate_predictions", "All candidate predictions"), ("model_runtime", "Runtime"),
+        ("two_stage_metrics", "Two-stage metrics"), ("two_stage_predictions", "Two-stage components"))) + '</nav>'
+
+
+def _material_insights(summary_table, importance_table):
+    rate_table = summary_table.loc[summary_table.target_kind.eq("signed_pci_rate")].sort_values(["material", "target"])
+    deduct_table = summary_table.loc[summary_table.target_kind.ne("signed_pci_rate")]
+    main = ''
+    for table, signed_rate in [(rate_table, True), (deduct_table, False)]:
+        if table.empty:
+            continue
+        heading = 'Signed PCI rate models' if signed_rate else 'Which deduct families are most predictable?'
+        baseline_name = 'weighted mean' if signed_rate else 'median'
+        main += '<section><h2>' + heading + '</h2>'
+        if signed_rate:
+            main += ('<p>DetRatePerYear is signed annual PCI change in <strong>PCI points/year</strong>. '
+                     'Negative values mean deterioration. Models are selected by development weighted RMSE '
+                     'and shown by surface, separately from deduct totals. MAE skill is a secondary diagnostic.</p>')
+        else:
+            main += '<p>Ranked by holdout <strong>MAE skill</strong>. Errors are in <strong>deduct points</strong>.</p>'
+        main += ('<p>MAE skill is 1 − model MAE / baseline MAE. Positive values improve on the training-derived '
+                 + baseline_name + ' baseline; zero means no improvement; negative means worse. '
+                 'An undefined score is shown as — when baseline error is zero. '
+                 'R² compares predictions with the holdout mean; negative R² indicates poor fit. '
+                 'MAE and RMSE use the saved observation weights; RMSE gives larger errors more influence.</p>')
+        overview_rows = [[_target_label(v), str(v.get("status") or '—'),
+                          _number(v.get("holdout_mae")), _number(v.get("holdout_rmse")),
+                          _percent(v.get("mae_skill")), _number(v.get("holdout_r2")),
+                          _number(v.get("valid_target_rows"), 0) + ' / ' + _number(v.get("valid_target_groups"), 0),
+                          _percent(v.get("nonzero_fraction")) + (' · mostly zero' if _true(v.get("mostly_zero_target")) else '')]
+                         for v in table.to_dict("records")]
+        main += _table(["Target", "Status", "Weighted holdout MAE", "Weighted holdout RMSE",
+                        "MAE skill", "R²", "Valid rows / groups", "Nonzero"], overview_rows)
+        main += ('<p class="caption">Raw errors are not used to rank targets with different scales. '
+                 'A mostly zero target can have small error while remaining difficult to predict when '
+                 'nonzero values occur. “Mostly zero” flags targets with fewer than 5% nonzero eligible '
+                 'observations; it is descriptive, not an accuracy judgment.</p></section>')
+    if summary_table.empty:
+        main += '<section><p>No target tasks were recorded.</p></section>'
+    for table, signed_rate in [(rate_table, True), (deduct_table, False)]:
+        strongest = []
+        for row in table.to_dict("records"):
+            if importance_table.empty:
+                break
+            subset = importance_table.loc[(importance_table.material == row["material"]) &
+                                         (importance_table.target == row["target"]) &
+                                         (importance_table.kind == "feature")].sort_values(
+                                             ["importance_mean", "feature"], ascending=[False, True])
+            labels = []
+            for feature in subset.head(3).to_dict("records"):
+                labels.append(str(feature["feature"]) + (' [climate]' if _true(feature["is_climate"]) else '')
+                              + ' (' + _percent(feature.get("baseline_relative_importance")) + ')')
+            if labels:
+                strongest.append([_target_label(row),
+                                  'positive holdout skill' if _true(row.get("importance_reliable")) else 'exploratory',
+                                  '; '.join(labels)])
+        if strongest:
+            metric = 'RMSE' if signed_rate else 'MAE'
+            heading = 'Predictors of signed PCI rate' if signed_rate else 'Predictors across deduct families'
+            main += '<section><h2>' + heading + '</h2>'
+            if signed_rate:
+                main += SIGNED_PREDICTOR_GUIDE
+            main += _table(["Target", "Interpretation", "Top predictors (" + metric + " increase / baseline " + metric + ")"], strongest)
+            main += ('<p class="caption">Percentages describe permutation error increases relative to each '
+                     'target’s baseline error. They are not percentages of explained variance and need not '
+                     'sum to 100%. Correlated inputs can share or mask importance; the climate-block result '
+                     'helps assess their combined contribution.</p></section>')
+    return main
 
 
 def build_study_report(out: Path, summaries: list[dict], audit: dict,
@@ -459,7 +592,12 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
     reject_links(model_root)
     if not model_root.is_dir():
         raise SafeError("REPORT_MODEL_DIRECTORY_REQUIRED")
-    seen, records, importance_tables, prediction_tables, leader_tables, cards = set(), [], [], [], [], []
+    original = audit.get("task_mode") == "original_pipeline"
+    summaries = list(summaries)
+    catalog = target_catalog(model_root, summaries, full=original)
+    labels = {material: target_labels(entries) for material, entries in catalog.items()}
+    seen, records, importance_tables, prediction_tables, leader_tables = set(), [], [], [], []
+    cards = {}
     model_rows = []
     stage_prediction_tables, stage_metric_tables = [], []
     comparison_specs = {"candidate_comparisons.csv": COMPARISON_COLUMNS, "family_summary.csv": FAMILY_COLUMNS,
@@ -475,6 +613,8 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
             raise SafeError("DUPLICATE_REPORT_TASK")
         seen.add((material, target))
         row = {key: summary.get(key) for key in SUMMARY_COLUMNS}
+        names = labels[material]
+        row["display_target"] = names.get(target, _target_label(row))
         signed_rate = _is_signed_rate(row)
         row["target_kind"] = "signed_pci_rate" if signed_rate else "deduct_total"
         row["target_units"] = "PCI points/year" if signed_rate else "deduct points"
@@ -511,7 +651,9 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
                 if _finite(denominator) and float(denominator) > 0 else np.nan)
         model_rows.extend(_model_results(row, leaders, task_comparisons["candidate_comparisons.csv"],
                                          task_comparisons["family_importance.csv"], task_comparisons["candidate_importance.csv"],
-                                         importance))
+                                         importance, prediction_curves(_path(root, "oof_predictions.csv"),
+                                             task_comparisons["candidate_predictions.csv"], predictions, row)))
+        importance = _display_features(importance, names)
         reliable = _true(row.get("importance_reliable"))
         label = _target_label(row)
         detail = '<section class="target"><h2>' + _text(material + ' · ' + label) + '</h2>'
@@ -597,7 +739,7 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
                         if not block[support_column].map(_true).all():
                             detail += '<p class="notice">Exploratory rankings: this score does not meet the support/improvement rule.</p>'
                         detail += _table(["Predictor / block", "Columns", "Error increase", "Repeat SD"], [
-                            [str(r["feature"]), str(r["columns"]), _number(r["importance_mean"]), _number(r["importance_std"])]
+                            [names.get(r["feature"], r["feature"]), _column_labels(r["columns"], names), _number(r["importance_mean"]), _number(r["importance_std"])]
                             for r in strongest.to_dict("records")])
             detail += '</details>'
         if not importance.empty and "kind" in importance:
@@ -616,7 +758,7 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
             detail += '<details><summary>All importance estimates</summary>'
             detail += _table(["Feature / block", "Type", row["importance_metric"].upper() + " increase", "Repeat SD"], feature_rows) + '</details>'
         detail += '</section>'
-        cards.append(detail)
+        cards.setdefault(material, []).append((label, detail))
     summary_table = pd.DataFrame(records, columns=SUMMARY_COLUMNS)
     # Keep different target kinds separate. Missing skill values sort last;
     # raw errors are deliberately not used to rank targets with different scales.
@@ -640,102 +782,72 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
         if name == "family_importance.csv" and "heuristic_support" not in combined and "reliable" in combined:
             combined = combined.rename(columns={"reliable": "heuristic_support"})
         combined.reindex(columns=["material", "target", *columns]).to_csv(_path(out, name), index=False)
-    rate_table = summary_table.loc[summary_table.target_kind.eq("signed_pci_rate")].sort_values(["material", "target"])
-    deduct_table = summary_table.loc[summary_table.target_kind.ne("signed_pci_rate")]
-    has_rate, has_deduct = not rate_table.empty, not deduct_table.empty
-    main = ''
-    for table, signed_rate in [(rate_table, True), (deduct_table, False)]:
-        if table.empty:
-            continue
-        heading = 'Signed PCI rate models' if signed_rate else 'Which deduct families are most predictable?'
-        baseline_name = 'weighted mean' if signed_rate else 'median'
-        main += '<section><h2>' + heading + '</h2>'
-        if signed_rate:
-            main += ('<p>DetRatePerYear is signed annual PCI change in <strong>PCI points/year</strong>. '
-                     'Negative values mean deterioration. Models are selected by development weighted RMSE '
-                     'and shown by surface, separately from deduct totals. MAE skill is a secondary diagnostic.</p>')
-        else:
-            main += '<p>Ranked by holdout <strong>MAE skill</strong>. Errors are in <strong>deduct points</strong>.</p>'
-        main += ('<p>MAE skill is 1 − model MAE / baseline MAE. Positive values improve on the training-derived '
-                 + baseline_name + ' baseline; zero means no improvement; negative means worse. '
-                 'An undefined score is shown as — when baseline error is zero. '
-                 'R² compares predictions with the holdout mean; negative R² indicates poor fit. '
-                 'MAE and RMSE use the saved observation weights; RMSE gives larger errors more influence.</p>')
-        overview_rows = [[str(v["material"]) + ' · ' + _target_label(v), str(v.get("status") or '—'),
-                          _number(v.get("holdout_mae")), _number(v.get("holdout_rmse")),
-                          _percent(v.get("mae_skill")), _number(v.get("holdout_r2")),
-                          _number(v.get("valid_target_rows"), 0) + ' / ' + _number(v.get("valid_target_groups"), 0),
-                          _percent(v.get("nonzero_fraction")) + (' · mostly zero' if _true(v.get("mostly_zero_target")) else '')]
-                         for v in table.to_dict("records")]
-        main += _table(["Surface · target", "Status", "Weighted holdout MAE", "Weighted holdout RMSE",
-                        "MAE skill", "R²", "Valid rows / groups", "Nonzero"], overview_rows)
-        main += ('<p class="caption">Raw errors are not used to rank targets with different scales. '
-                 'A mostly zero target can have small error while remaining difficult to predict when '
-                 'nonzero values occur. “Mostly zero” flags targets with fewer than 5% nonzero eligible '
-                 'observations; it is descriptive, not an accuracy judgment.</p></section>')
-    if summary_table.empty:
-        main += '<section><p>No target tasks were recorded.</p></section>'
-    for table, signed_rate in [(rate_table, True), (deduct_table, False)]:
-        strongest = []
-        for row in table.to_dict("records"):
-            if importance_table.empty:
-                break
-            subset = importance_table.loc[(importance_table.material == row["material"]) &
-                                         (importance_table.target == row["target"]) &
-                                         (importance_table.kind == "feature")].sort_values(
-                                             ["importance_mean", "feature"], ascending=[False, True])
-            labels = []
-            for feature in subset.head(3).to_dict("records"):
-                labels.append(str(feature["feature"]) + (' [climate]' if _true(feature["is_climate"]) else '')
-                              + ' (' + _percent(feature.get("baseline_relative_importance")) + ')')
-            if labels:
-                strongest.append([str(row["material"]) + ' · ' + _target_label(row),
-                                  'positive holdout skill' if _true(row.get("importance_reliable")) else 'exploratory',
-                                  '; '.join(labels)])
-        if strongest:
-            metric = 'RMSE' if signed_rate else 'MAE'
-            heading = 'Predictors of signed PCI rate' if signed_rate else 'Predictors across deduct families'
-            main += '<section><h2>' + heading + '</h2>'
-            main += _table(["Surface · target", "Interpretation", "Top predictors (" + metric + " increase / baseline " + metric + ")"], strongest)
-            main += ('<p class="caption">Percentages describe permutation error increases relative to each '
-                     'target’s baseline error. They are not percentages of explained variance and need not '
-                     'sum to 100%. Correlated inputs can share or mask importance; the climate-block result '
-                     'helps assess their combined contribution.</p></section>')
-    main += _coverage(audit, has_rate=has_rate, has_deduct=has_deduct) + ''.join(cards)
-    html = '''<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
-<title>Deduct predictability study</title><style>
-:root{color-scheme:light;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c3048;background:#edf2f6}
-body{margin:0 auto;padding:28px;max-width:1250px;line-height:1.55}h1{font-size:2rem;margin:0}h2{font-size:1.35rem;line-height:1.3}h3{font-size:1.05rem}p{margin:.8rem 0}
-header{padding:12px 0 26px}section{background:white;border:1px solid #d9e4ee;border-radius:12px;padding:22px;margin-bottom:22px}a{color:#066f80}nav{display:flex;flex-wrap:wrap;gap:16px}.caption,.empty{font-size:.86rem;color:#51657c}.notice{background:#fff6e6;border-left:4px solid #bc7b13;padding:10px 14px}.badge{display:inline-block;border-radius:5px;background:#e9f0f6;padding:3px 8px}.table-wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{padding:9px;text-align:left;vertical-align:top;border-bottom:1px solid #e0e8ef;overflow-wrap:anywhere}th{background:#f0f5f8;font-weight:650}tbody tr:nth-child(even){background:#f8fafc}.charts{display:grid;grid-template-columns:1fr 1fr;gap:28px}svg{width:100%;height:auto}svg text{font-family:inherit;font-size:12px}summary{cursor:pointer;font-weight:650;margin:14px 0}footer{font-size:.84rem;color:#51657c}
-.matrix{max-height:32rem;overflow:auto}.matrix th{position:sticky;top:0;z-index:1}.matrix th:first-child{left:0;z-index:2}.matrix td,.matrix th{min-width:4rem;text-align:center}.matrix th:first-child{min-width:10rem;text-align:left}.distributions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px}figure{min-width:0;margin:0;border:1px solid #d9e4ee;border-radius:8px;padding:12px}figure strong,figure small{display:block;overflow-wrap:anywhere}small{color:#51657c}.freq span{display:block;background:#16827d;height:6px}.freq{font-size:.82rem}.location-map{max-height:36rem}.charts>*{min-width:0}.matrix td{font-variant-numeric:tabular-nums}details>summary{overflow-wrap:anywhere}
-#errors-warnings table{min-width:48rem}#errors-warnings :is(th,td):is(:nth-child(1),:nth-child(4),:nth-child(5)){white-space:nowrap}
-@media(max-width:760px){body{padding:12px}section{padding:14px}.charts{grid-template-columns:1fr}table{font-size:.8rem}}
-@media print{@page{size:landscape;margin:12mm}body{max-width:none;padding:0;background:white;font-size:10pt}section{border-radius:0;padding:10pt;margin:0 0 12pt;break-inside:auto}h1,h2,h3{break-after:avoid}.target{break-before:page}.charts{grid-template-columns:1fr 1fr;gap:16pt}.charts>div{break-inside:avoid}svg{max-height:155mm}table{font-size:8pt;table-layout:fixed}th,td{padding:5pt}thead{display:table-header-group}tr{break-inside:avoid}.table-wrap{overflow:visible}details>*{display:block}summary{display:none}nav{display:none}a{color:inherit;text-decoration:none}}
-</style></head><body><header><h1>Deduct predictability study</h1>
-<p>Observed family totals · grouped validation · climate and available covariates</p>
-<nav aria-label="Download complete results"><a href="target_summary.csv">Target summary CSV</a><a href="feature_importance.csv">Feature importance CSV</a><a href="model_leaderboard.csv">Model comparisons CSV</a><a href="predictions.csv">Predictions CSV</a><a href="family_summary.csv">Family comparisons CSV</a><a href="candidate_importance.csv">Candidate feature impact CSV</a><a href="family_importance.csv">Family explanations CSV</a><a href="candidate_comparisons.csv">All candidate scores CSV</a><a href="candidate_predictions.csv">All candidate predictions CSV</a><a href="model_runtime.csv">Runtime CSV</a><a href="two_stage_metrics.csv">Two-stage metrics CSV</a><a href="two_stage_predictions.csv">Two-stage components CSV</a></nav></header>'''
-    if has_rate:
-        html = html.replace('Deduct predictability study', 'Pavement target predictability study')
-        subtitle = 'Signed PCI rate and observed family totals' if has_deduct else 'Signed PCI rate'
-        html = html.replace('Observed family totals ·', subtitle + ' ·')
-    sections = [
+    panel_titles = [
         ("associations", "Feature associations"), ("distributions", "Feature and target distributions"),
-        ("locations", "Data points by location"), ("top-models", "Top five models"),
-        ("top-impact", "Feature impact for the top five models"), ("other-models", "All other models"),
-        ("insights", "Additional insights and visualizations"), ("errors-warnings", "Errors and warnings")]
-    navigation = '<nav aria-label="Report sections">' + ''.join(
-        f'<a href="#{key}">{name}</a>' for key, name in sections) + '</nav>'
-    start = html.index('<nav aria-label="Download')
-    downloads = html[start:html.index('</nav>', start) + 6]
-    html = html[:start] + navigation + '</header><main>'
-    findings_by_surface = {}
-    plots = exploration_sections(surfaces, findings_by_surface=findings_by_surface,
-                                numeric_features=audit.get("climate_features") or ())
-    diagnostics = _errors_and_warnings(audit, records, model_rows, findings_by_surface)
-    bodies = [*plots, *_ranked_models(model_rows), main + "<!-- run report links -->" + downloads, diagnostics]
-    for (key, heading), body in zip(sections, bodies):
-        html += f'<section id="{key}"><h2>{heading}</h2>{body}</section>'
-    html += '</main>' + '<footer>This report is self-contained and makes no network requests. Outputs remain in the private run directory.</footer></body></html>'
+        ("locations", "Data points by location"), ("targets", "Target dictionary"),
+        ("top-models", "Top five models"), ("top-impact", "Feature impact and lift for the top five"),
+        ("other-models", "All other models"), ("report-card", "Model report card"),
+        ("scores", "How to read the scores"), ("insights", "Additional insights and visualizations"),
+        ("climate", "Climate calculations"), ("run", "Run details and exports"),
+        ("errors-warnings", "Errors and warnings"),
+    ]
+    panels = {key: (heading, {}) for key, heading in panel_titles}
+    findings = {}
+    feature_sets = {}
+    # A full run yields one surface at a time so the large modeling matrices can be released.
+    for surface in surfaces:
+        material, _, features, _, _ = surface
+        feature_sets[material] = features
+        plots = exploration_sections([surface], findings_by_surface=findings,
+                                    numeric_features=audit.get("climate_features") or (),
+                                    labels=labels.get(material, {}))
+        for key, plot in zip(("associations", "distributions", "locations"), plots):
+            panels[key][1][material] = plot
+    diagnostics = diagnostics_panels(audit, records, model_rows, findings)
+    materials = sorted(set(catalog) | set(feature_sets) | (diagnostics.keys() - {""}))
+    all_climate = set(audit.get("climate_features") or ())
+    for material in materials:
+        names = labels.get(material, {})
+        summaries_here = summary_table.loc[summary_table.material.eq(material)].copy()
+        summaries_here["display_target"] = summaries_here.target.map(names).fillna(summaries_here.original_target)
+        importance_here = _display_features(importance_table.loc[importance_table.material.eq(material)], names)
+        models_here = [m for m in model_rows if m["material"] == material]
+        for model in models_here:
+            model["impact"] = _display_features(model["impact"], names)
+        for key in ("associations", "distributions", "locations"):
+            panels[key][1].setdefault(material, '<p class="empty">Eligible rows for this material are unavailable.</p>')
+        for key, block in zip(("top-models", "top-impact", "other-models"), _ranked_models(models_here)):
+            panels[key][1][material] = block
+        features = feature_sets.get(material)
+        climate = sorted(all_climate.intersection(features or ()))
+        if original and material in catalog:
+            manifest = _path(model_root, "materials", material, "features.json")
+            if manifest.is_file():
+                admitted = json.loads(manifest.read_text(encoding="utf-8"))
+                features = admitted.get("features", features)
+                climate = admitted.get("climate_features", climate)
+        elif not original and features is None:
+            features = audit.get("features")
+            climate = sorted(all_climate.intersection(features or ()))
+        panels["targets"][1][material] = target_dictionary_html(catalog.get(material, {}))
+        panels["report-card"][1][material] = _model_report_card(models_here)
+        panels["scores"][1][material] = score_guide(summaries_here, prediction_table)
+        panels["insights"][1][material] = (
+            _material_insights(summaries_here, importance_here) +
+            '<h3>Predictor selection</h3>' + feature_guide(audit, features, climate) +
+            '<h3>Target details</h3>' + picker("Target", cards.get(material, ())))
+        panels["climate"][1][material] = climate_guide(climate, original=original,
+            existing=audit.get("climate", {}).get("mode") == "existing")
+        panels["errors-warnings"][1][material] = diagnostics.get(material, '')
+    has_rate = summary_table.target_kind.eq("signed_pci_rate").any()
+    has_deduct = summary_table.target_kind.ne("signed_pci_rate").any()
+    # Run-wide totals have no saved material breakdown.
+    coverage = _coverage({**audit, "features": [], "predictors": []}, has_rate=has_rate, has_deduct=has_deduct)
+    shared = {"run": '<h3>All materials combined</h3>' + coverage + '<!-- run report links -->' + DOWNLOADS,
+              "errors-warnings": '<details><summary>Run-wide checks</summary>' + diagnostics[""] + '</details>'}
+    if not materials:
+        shared["associations"] = '<p>No target tasks were recorded.</p>'
+    title = 'Pavement target predictability study' if has_rate else 'Deduct predictability study'
+    html = render_dashboard(title, 'Inspection data and model performance by pavement material',
+                            panels, materials, shared=shared)
     _path(out, "dashboard.html").write_text(html, encoding="utf-8")

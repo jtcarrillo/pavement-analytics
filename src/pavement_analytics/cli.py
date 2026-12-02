@@ -63,6 +63,9 @@ def parser() -> Parser:
     full.add_argument("--quiet", action="store_true", help="Print fixed status/error codes only; save progress in the run logs")
     full.add_argument("--progress", action="store_true", help="Open a live local progress window immediately")
     full.add_argument("--open", action="store_true", help="Open live progress now and the consolidated dashboard after success")
+    report = commands.add_parser("report", help="Rebuild the dashboard from a completed full run")
+    report.add_argument("run_workspace", type=Path, help="Completed private full-run workspace")
+    report.add_argument("--open", action="store_true", help="Open the new local dashboard")
     monitor = commands.add_parser("monitor", help="View progress of an existing full run without restarting it")
     monitor.add_argument("monitor_workspace", type=Path, nargs="?", help="Existing full-run workspace; defaults to the latest run under ~/pavement-runs")
     monitor.add_argument("--open", action="store_true", help="Open the local progress window")
@@ -101,23 +104,31 @@ def main(argv=None) -> int:
     changed_opt_in = False
     try:
         args = parser().parse_args(argv)
-        if args.command == "qualify":
-            if args.workspace is not None or (args.private_pilot and args.run_workspace is None) or (args.run_workspace is not None and args.candidate_ids):
+        if args.command in {"qualify", "report"}:
+            if args.command == "report" and args.workspace is not None:
+                raise SafeError("DUPLICATE_WORKSPACE_ARGUMENT")
+            if args.command == "qualify" and (args.workspace is not None or (args.private_pilot and args.run_workspace is None) or (args.run_workspace is not None and args.candidate_ids)):
                 raise SafeError("INVALID_QUALIFICATION_ARGUMENTS")
             previous_opt_in = os.environ.get("PAVEMENT_PRIVATE_EXECUTION")
             os.environ["PAVEMENT_PRIVATE_EXECUTION"] = "1"
             changed_opt_in = True
             refuse_public_execution()
-            from .qualification_cli import qualification_command
-            from .progress import FullProgress
             with private_umask():
-                result_path = qualification_command(args, progress=FullProgress(sys.stdout))
+                if args.command == "report":
+                    from .full_modeling import rebuild_full_report
+                    result_path = rebuild_full_report(args.run_workspace)
+                    label, code = "Dashboard", "PRIVATE_DASHBOARD_READY"
+                else:
+                    from .qualification_cli import qualification_command
+                    from .progress import FullProgress
+                    result_path = qualification_command(args, progress=FullProgress(sys.stdout))
+                    label, code = "Qualification", "PRIVATE_QUALIFICATION_READY"
                 if args.open:
                     from .monitor import open_local_window
                     if not open_local_window(result_path):
                         print("DASHBOARD_OPEN_FAILED_OPEN_HTML_MANUALLY")
-            print("PRIVATE_QUALIFICATION_READY")
-            print("  Qualification: " + str(result_path))
+            print(code)
+            print(f"  {label}: {result_path}")
             return 0
         if args.command == "monitor":
             from .monitor import monitor_existing

@@ -75,6 +75,11 @@ src/pavement_analytics/study_modeling.py
 src/pavement_analytics/synthetic_benchmark.py
 src/pavement_analytics/study_reporting.py
 src/pavement_analytics/report_exploration.py
+src/pavement_analytics/report_diagnostics.py
+src/pavement_analytics/report_guide.py
+src/pavement_analytics/report_lift.py
+src/pavement_analytics/report_navigation.py
+src/pavement_analytics/report_targets.py
 src/pavement_analytics/report_audits.py
 src/pavement_analytics/report_model_diagnostics.py
 src/pavement_analytics/world_land.py
@@ -114,6 +119,11 @@ tests/test_study_modeling.py
 tests/test_model_registry.py
 tests/test_synthetic_benchmark.py
 tests/test_study_reporting.py
+tests/test_report_diagnostics.py
+tests/test_report_guide.py
+tests/test_report_lift.py
+tests/test_report_rebuild.py
+tests/test_report_targets.py
 tests/test_temp_support.py
 tests/test_ungraded_deducts.py
 tests/test_xgboost.py
