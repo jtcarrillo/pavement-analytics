@@ -381,5 +381,50 @@ class StudyReportingTests(unittest.TestCase):
                 self.assertIn('additional independent data', html)
 
 
+
+class RegionalExplorationTests(unittest.TestCase):
+    def test_single_surface_offers_field_selection_and_gallery_without_duplicate_plots(self):
+        from pavement_analytics.report_exploration import exploration_sections
+        from pavement_analytics.report_navigation import render_dashboard
+
+        frame = pd.DataFrame({"x": [1, 2], "y": [2, 3], "z": [9, 11]})
+        coords = pd.DataFrame({"latitude": [30, 30], "longitude": [2, 2]})
+        surfaces = [("APC", frame, ["x"], ["y", "z"], coords)]
+        association, histograms, _ = exploration_sections(surfaces)
+        self.assertNotIn("<summary>APC", association + histograms)
+        self.assertIn("Field type <select><option>Target</option><option>Feature</option>", histograms)
+        self.assertIn("Target <select><option>y</option><option>z</option>", histograms)
+        self.assertIn("<option>Compare all target distributions</option>", histograms)
+        self.assertEqual(histograms.count("Histogram of y"), 1)
+        html = render_dashboard("Test", "", {"fields": ("Fields", {"APC": histograms})}, ["APC"])
+        self.assertIn(".gallery-picker:has(>label>select>option:last-child:checked)>[data-choice]{display:block}", html)
+
+    def test_maps_are_independent_and_use_common_bins_and_constant_marker_size(self):
+        from pavement_analytics.report_exploration import exploration_sections
+
+        # +180 and -180 specify one location; a point across the date line stays in the same panel.
+        locations = [(11., 180.)]*8 + [(11., -180.)]*2 + [(11., 179.)] + [(33., -87.), (55., 5.)]
+        coords = pd.DataFrame(locations, columns=["latitude", "longitude"])
+        frame = pd.DataFrame({"x": range(len(coords)), "y": range(len(coords))})
+        surfaces = [("APC", frame, ["x"], ["y"], coords),
+                    ("PCC", frame.iloc[:2], ["x"], ["y"], coords.iloc[:2])]
+        matrices, distributions, maps = exploration_sections(surfaces, labels={"y": "7 <deduct>"})
+        self.assertIn("7 &lt;deduct&gt;", matrices)
+        self.assertIn("Histogram of 7 &lt;deduct&gt;", distributions)
+        self.assertIn("13 of 13 modeling rows mapped to 4 distinct locations", maps)
+        self.assertIn("2 of 2 modeling rows mapped to 1 distinct location", maps)
+        self.assertIn("North America &amp; North Atlantic", maps)
+        self.assertIn("Europe, Africa &amp; western Asia", maps)
+        self.assertIn("Pacific &amp; Alaska · 11 rows · 2 locations", maps)
+        circles = re.findall(r'<circle [^>]*r="([0-9.]+)" fill="(#[0-9a-f]+)"[^>]*><title>(.*?)</title>', maps)
+        self.assertEqual(len(circles), 5)
+        self.assertEqual(len({radius for radius, _, _ in circles}), 1)
+        self.assertEqual(len({color for _, color, _ in circles}), 2)
+        self.assertIn("11°, -180° · 10 rows", [title for _, _, title in circles])
+        definitions = set(re.findall(r'<g id="(location-basemap-[^"]+)"', maps))
+        self.assertEqual(len(definitions), 2)
+        self.assertEqual(definitions, set(re.findall(r'<use href="#([^"]+)"', maps)))
+
+
 if __name__ == '__main__':
     unittest.main()
