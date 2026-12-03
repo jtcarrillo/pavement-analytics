@@ -5,8 +5,8 @@ import numpy as np
 import pandas as pd
 
 
-def _curve(frame, expected_rows=None):
-    """Bin by prediction rank before computing weighted observed and predicted means."""
+def prediction_values(frame, expected_rows=None):
+    """Return predictions, actuals and weights only for a complete evaluation partition."""
     if not {"actual", "prediction", "weight"} <= set(frame) or frame.empty:
         return None
     if expected_rows is not None and pd.notna(expected_rows) and len(frame) != expected_rows:
@@ -16,11 +16,19 @@ def _curve(frame, expected_rows=None):
     data = frame[["prediction", "actual", "weight"]].apply(pd.to_numeric, errors="coerce").to_numpy(float)
     if not np.isfinite(data).all() or (data[:, 2] <= 0).any():
         return None
-    prediction, actual, weights = data.T
+    return data.T
+
+
+def _curve(frame, expected_rows=None):
+    """Bin by prediction rank before computing weighted observed and predicted means."""
+    values = prediction_values(frame, expected_rows)
+    if values is None:
+        return None
+    prediction, actual, weights = values
     distinct, group, counts = np.unique(prediction, return_inverse=True, return_counts=True)
     # Midranks keep every group of tied predictions together, including a constant baseline.
     midranks = counts.cumsum() - counts / 2
-    bins = np.floor(midranks * min(20, len(distinct)) / len(data)).astype(int)[group]
+    bins = np.floor(midranks * min(20, len(distinct)) / len(actual)).astype(int)[group]
     size = np.bincount(bins)
     weight = np.bincount(bins, weights=weights)
     used = size > 0

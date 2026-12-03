@@ -1,8 +1,7 @@
 # Pavement Analytics
 
 Generic Python tools for Pavement Condition Index (PCI), deduct values, and PAVER
-inspection exports. Version 0.6.1 provides a runnable curation and analysis
-foundation. All operational inputs, configuration, provenance, fitted models,
+inspection exports. All operational inputs, configuration, provenance, fitted models,
 and results belong in a separate private workspace.
 
 ## Implemented
@@ -44,8 +43,8 @@ and results belong in a separate private workspace.
 
 The `full` command restores the original inspection-pair pipeline, including
 its complete ERA5 calculations, distress preparation, PCI reconstruction and
-Shapley decomposition, then runs local models for each deduct-family total and
-each surface's `DetRatePerYear`. DataRobot is retired; no SDK, account, upload or
+Shapley decomposition, then runs local models for each deduct family, each
+exported individual deduct code and each surface's `DetRatePerYear`. DataRobot is retired; no SDK, account, upload or
 external training service is required. See [the full pipeline guide](docs/full-pipeline.md).
 
 `full` finishes with an `11_qualification` report linked from the dashboard.
@@ -93,13 +92,20 @@ pavement full "/path/to/private/data" --open
 ```
 
 This runs every original preparation stage and then models end-inspection
-deduct-family totals and the signed annual PCI rate `DetRatePerYear` for each
-surface. The rate is `(PCI_end - PCI_start) * 365 / delta_days`, in **PCI points
+deduct-family totals, individual deduct totals and the signed annual PCI rate
+`DetRatePerYear` for each surface. The rate is `(PCI_end - PCI_start) * 365 / delta_days`, in **PCI points
 per year**; deterioration is negative. Deduct-family targets remain endpoint
 totals in deduct points. Their raw errors are not interchangeable with rate
 errors. Local candidates include baselines, ElasticNet, random forests,
 ExtraTrees, additive splines and, for nonnegative deduct levels,
 occurrence/severity models.
+
+Each individual code pools the deduct points in its exported severity channels.
+Family totals and individual codes have separate model-ready tables with shared
+validation folds. The estimator receives one outcome and the audited predictors.
+A new full run trains the individual-code models. The dashboard shows the
+material's full predictor association matrix and the observed target mean and
+median next to candidate-specific holdout MAE, RMSE and R².
 
 The rate task is enabled by default; set `include_pci_rate` to `false` in the
 private full-pipeline profile to omit it. Its constant baseline is the weighted

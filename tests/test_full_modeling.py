@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import ElasticNet
 
-from pavement_analytics.full_modeling import _rate_benchmark, consolidate_full_models, run_full_models
+from pavement_analytics.full_modeling import _rate_benchmark, _report_surfaces, consolidate_full_models, run_full_models
 from pavement_analytics.original.common import Run
 from pavement_analytics.report_audits import audit_findings
 from pavement_analytics.security import SafeError
@@ -144,6 +144,68 @@ class FullModelTests(unittest.TestCase):
         self.assertEqual(set(consolidated.original_target), {"fam_thermal deduct_end", "fam_other deduct_end"})
         bundle = joblib.load(out / "materials/PCC/level_thermal/model.joblib")
         self.assertEqual(bundle["weighting"], "interval_days")
+
+    def write_individual_dataset(self):
+        self.frame["_pipeline_model_row"] = np.arange(len(self.frame))
+        self.frame.to_csv(self.modeldir / "PCC.csv", index=False)
+        code_folder = self.modeldir / "individual"
+        code_folder.mkdir()
+        family_targets = self.feature_audit.loc[self.feature_audit.disposition.eq("TARGET"), "column"]
+        codes = self.frame.drop(columns=family_targets)
+        codes["64 deduct_total_end"] = 1 + codes.MeanTempC_1980_present
+        codes.loc[0, "64 deduct_total_end"] = np.nan
+        codes.to_csv(code_folder / "PCC.csv", index=False)
+        audit = self.feature_audit.loc[~self.feature_audit.column.isin(family_targets)]
+        pd.concat([audit, pd.DataFrame([{"column": "64 deduct_total_end", "disposition": "TARGET"}])]).to_csv(
+            code_folder / "PCC_feature_audit.csv", index=False)
+        self.report["stages"]["07_modeling_PCC"] = {"stats": {"individual_targets": ["64 deduct_total_end"]}}
+        return codes
+
+    def test_individual_fits_get_one_target_and_share_family_row_ids_and_weights(self):
+        codes = self.write_individual_dataset()
+        def check_fit(table, features, target, destination, **kwargs):
+            self.assertEqual(set(table), {*features, "group_id", "row_id", "delta_days", target})
+            self.assertEqual(set(features), {"PCI_start", "MeanTempC_1980_present"})
+            np.testing.assert_array_equal(table.row_id, self.frame.index)
+            np.testing.assert_array_equal(table.delta_days, self.frame.delta_days)
+            pd.testing.assert_frame_equal(kwargs["partitions"], self.plan)
+            return search_levels(table, features, target, destination, **kwargs)
+
+        with patch("pavement_analytics.study_modeling.candidates", linear_candidates), patch(
+                "pavement_analytics.full_modeling.search_levels", side_effect=check_fit):
+            summaries, audit, _ = run_full_models(self.pipeline, self.report, self.cfg)
+        self.assertEqual(audit["model_rows"], len(codes))
+        self.assertEqual(len(summaries), 3)
+        individual = next(row for row in summaries if row["target_dataset"] == "individual")
+        self.assertEqual((individual["target"], individual["original_target"]), ("code_64", "64 deduct_total_end"))
+        self.assertEqual(individual["excluded_missing_target"], 1)
+        out = self.pipeline / "09_local_models"
+        mapping = pd.read_csv(out / "target_map.csv").set_index("target")
+        self.assertEqual(mapping.loc["code_64", "target_dataset"], "individual")
+        self.assertTrue(mapping.loc[["level_thermal", "level_other"], "target_dataset"].eq("family").all())
+        prediction = pd.read_csv(out / "materials/PCC/code_64/holdout_predictions.csv")
+        np.testing.assert_allclose(prediction.actual, codes.iloc[prediction.row_id]["64 deduct_total_end"])
+        # The report joins labels by inspection identity, even when source ordering changes.
+        codes.iloc[::-1].to_csv(self.modeldir / "individual/PCC.csv", index=False)
+        _, table, features, targets, _ = next(_report_surfaces(out, summaries))
+        self.assertEqual(set(targets), set(mapping.original_target))
+        self.assertFalse(set(targets) & set(features))
+        np.testing.assert_allclose(pd.to_numeric(table["64 deduct_total_end"]), codes["64 deduct_total_end"],
+                                   equal_nan=True)
+
+    def test_individual_inputs_validate_pair_alignment_and_outcome_isolation(self):
+        codes = self.write_individual_dataset()
+        code_path = self.modeldir / "individual/PCC.csv"
+        # The permutation exchanges two rows from the same group and fold.
+        codes.loc[[0, 1], "_pipeline_model_row"] = [1, 0]
+        codes.to_csv(code_path, index=False)
+        with self.assertRaisesRegex(SafeError, "TARGET_DATASET_ROWS_OR_FEATURES_MISMATCH"):
+            run_full_models(self.pipeline, self.report, self.cfg)
+        codes.loc[[0, 1], "_pipeline_model_row"] = [0, 1]
+        codes["fam_thermal deduct_end"] = self.frame["fam_thermal deduct_end"]
+        codes.to_csv(code_path, index=False)
+        with self.assertRaisesRegex(SafeError, "TARGET_DATASET_MISMATCH"):
+            run_full_models(self.pipeline, self.report, self.cfg)
 
     def test_progress_covers_missing_and_constant_targets_without_changing_results(self):
         extra_targets = ["fam_missing deduct_end", "fam_constant deduct_end"]

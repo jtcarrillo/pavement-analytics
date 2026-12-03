@@ -214,7 +214,7 @@ def _score(y, prediction, weights) -> dict:
     variance = np.average((y - np.average(y, weights=weights)) ** 2, weights=weights)
     return {"mae": float(np.average(np.abs(error), weights=weights)),
             "rmse": float(np.sqrt(mse)),
-            "r2": float(1 - mse / variance) if variance > 0 else None}
+            "r2": float(1 - mse / variance) if np.min(y) < np.max(y) and variance > 0 else None}
 
 
 def _fit(estimator, X, y, weights, groups=None):
@@ -538,6 +538,7 @@ def _search_levels(table: pd.DataFrame, features: list[str], target: str, out: P
                  "delta_PCI", "DetRatePerYear"}
     if any(not isinstance(name, str) or name in forbidden or name.endswith(("_end", "_delta"))
            or name.startswith(("level_", "oracle_", "truth_", "_source_")) or "__conditional_" in name
+           or (name.startswith("code_") and name[5:].isdigit())
            or name.endswith(("__p_positive", "__positive_mean"))
            for name in features):
         raise SafeError("UNSAFE_MODEL_FEATURE")

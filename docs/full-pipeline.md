@@ -9,9 +9,11 @@ lookback exposure contract; it is not required by `full`.
 ## Material-specific dashboard
 
 Open `10_report/dashboard.html` in the private full-run directory. The report
-starts with a feature–target association matrix and an expandable numeric
-predictor matrix for each surface. Histograms show numeric distributions,
-category bars show frequencies, and the offline map counts each eligible
+starts with a predictor-by-predictor association matrix for each surface and
+also shows feature-to-target associations. Counts in each cell use rows
+with both fields observed. Numeric distributions distinguish exact zeros from
+the spread of nonzero values when zeros dominate. Category bars show
+frequencies, and the offline map counts each eligible
 inspection pair once at its source coordinates. The descriptive plots use
 unweighted development and holdout rows together. Site names are omitted.
 The corresponding `study` report counts eligible individual inspections.
@@ -25,6 +27,11 @@ computed model column, including the inputs to the signed PCI rate.
 
 Within each material, the top five entries are fitted candidate–target–predictor-set
 combinations with both holdout errors and a defined development CV skill.
+The table shows each entry's holdout MAE, RMSE and R², with the observed target
+mean and median on that holdout, all using the same evaluation weights. A median
+of zero helps identify targets for which at least half the observed weight is at
+zero, provided deduct totals are nonnegative. R² is undefined for a constant
+observed target.
 Skill is one minus candidate CV loss divided by baseline CV loss for the same
 task and predictor set. Deduct tasks use MAE and signed rate tasks use RMSE.
 The remaining entries include constant baselines and unsuccessful attempts.
@@ -54,6 +61,23 @@ Each finding identifies its scope, count and unit. A row can have more than one
 finding. The map omits rows with incomplete or invalid coordinates. Negative
 signed PCI changes are valid. A completed dashboard can describe only the
 stages and artifacts available when the report was built.
+
+## Version 0.7.0 numerical release notes
+
+Full runs add one end-inspection target per exported individual deduct code and
+pavement material. Family totals remain available to compare a damage category
+with its individual components. Both use deduct points and select models by
+development CV MAE. The number of model searches now depends on the source
+schemas. A fresh `pavement full` run is required to train the additional tasks.
+`pavement report` can update the presentation of a completed run using its saved
+rows and predictions.
+
+The primary family/rate table and the individual-code table under
+`07_modeling/partitioned/individual/` share row identities, predictors, interval
+weights and group assignments. Each fit receives only its own target and the
+admitted predictors. Keeping the same holdout groups makes performance
+comparisons across the two datasets possible. Check coverage for each target
+because source exports may differ.
 
 ## Version 0.6.1 numerical release notes
 
@@ -119,7 +143,8 @@ overrides its old `input_dir`; output goes into the new private workspace,
 without overwriting the old run. The full command enables climate, distress,
 PCI and Shapley even if the old profile had skip flags. Those overrides are
 audited. Legacy target lists are replaced by the standard sweep: existing
-end-inspection deduct-family totals plus `DetRatePerYear` for each surface.
+end-inspection deduct-family totals, individual deduct totals and
+`DetRatePerYear` for each surface.
 Legacy `datarobot` settings are recorded as ignored, including `train`.
 
 ## Required private inputs
@@ -329,12 +354,13 @@ model predictors so held-out observations cannot influence a learned feature.
 
 The original pairing population and interval weights are retained. By default,
 each surface has a standard `DetRatePerYear` task alongside the existing
-end-inspection deduct-family tasks. Set `include_pci_rate` to `false` in the
+end-inspection family and individual deduct tasks. Set `include_pci_rate` to `false` in the
 private full-pipeline profile to opt out of the additional rate task. These
 targets have different meanings and units:
 
 | Target | Definition | Units | Development selection |
 |---|---|---|---|
+| `NN deduct_total_end` | Observed deduct points for one code at the ending inspection, pooled across its exported severity channels | Deduct points | Mean fold interval-weighted MAE |
 | `fam_<family> deduct_end` | Observed family deduct total at the ending inspection | Deduct points | Mean fold interval-weighted MAE |
 | `DetRatePerYear` | `(PCI_end - PCI_start) * 365 / delta_days` | PCI points per year | Mean fold interval-weighted RMSE |
 
@@ -350,7 +376,7 @@ construction/increases; the rate task does not admit those excluded transitions.
 For example, PCI 80 to 70 over 730 days gives `-5` PCI points per year.
 More negative rates mean faster observed deterioration. Do not silently negate
 the target, take its absolute value, or interpret it as ending PCI.
-Stage `07_modeling` applies a minimum of 365 days to both target types.
+Stage `07_modeling` applies a minimum of 365 days to every target.
 A pair exactly 365 days apart meets this requirement. Profiles can set
 `min_delta_days` above 365. For an older profile with a positive minimum below
 365, the full setup report records the adjustment to 365. Rejected pairs are
@@ -367,7 +393,7 @@ weighted MAE  = sum(w_i * abs(y_i - yhat_i)) / sum(w_i)
 weighted RMSE = sqrt(sum(w_i * (y_i - yhat_i)^2) / sum(w_i))
 ```
 
-Both rate errors have units of PCI points per year; deduct-family errors have
+Both rate errors have units of PCI points per year. Deduct errors have
 units of deduct points. Lower is better. RMSE gives larger errors more influence
 than MAE. The rate model is chosen using development CV RMSE, not the reserved
 holdout score. Each CV fold uses interval-weighted errors; the selection score
@@ -395,21 +421,29 @@ samples after the interval endpoint. This is a **retrospective association
 study**, not an evaluation of inputs available for a future forecast. Feature
 importance does not establish that climate caused the observed distress.
 
-The original structural-zero treatment of exported blank distress cells is
-retained. Malformed values are quarantined. Simultaneous positive ungraded and
-graded channels for one distress code are also quarantined to avoid an unknown
+For one code, the pipeline sums the original **deduct points** across exported
+L, M and H severity columns. It also accepts an unsuffixed deduct column.
+For instance, L = 2, M = 3 and H = 5 yield 10 deduct points for the code.
+A family sums the exported codes assigned to that category. A source that
+omits an entire code leaves its individual target missing. A quantity column
+alone supplies no deduct-point observation. Blanks within exported deduct
+columns are interpreted as zero. Source schemas apply to a whole export. If one
+file contains several materials and one shared distress header, blank rows for
+another material can contribute zeros to its histogram. Malformed values are
+quarantined. Simultaneous positive ungraded and graded channels for one distress
+code are also quarantined to avoid an unknown
 double count. A family with no deduct channels in a source export stays missing
 for that source. Partially exported families retain their observed sums and are
 flagged; these may represent different coverage across sources. Review
 `01_split/source_family_schema.csv`, `05_targets/<surface>_family_target_coverage.csv`,
-export-gap checks and target exclusion audits before interpreting results.
+`05_targets/<surface>_code_target_coverage.csv`, export-gap checks and target exclusion audits before interpreting results.
 
 The original numeric calculations have generated-input parity checks against
 the recovered implementation. Deliberate integration changes are limited to
 privacy/boundary guards, robust header/date setup, explicit blank/malformed
 handling, ambiguity quarantine, target-specific availability, retained constant
-targets, shared validation, local training/reporting, and the additional signed
-PCI-rate task. Those checks do not constitute standards certification or
+targets, shared validation, local training/reporting, the individual deduct tasks
+and the signed PCI-rate task. Those checks do not constitute standards certification or
 validation on operational data.
 
 ## Local models and interpretation
@@ -420,7 +454,7 @@ signed `full` rate task uses CV-RMSE selection; all original preparation stages
 are preserved. The library call to `search_levels` without `model_options`
 retains its established in-process execution path.
 
-Each material/deduct-family task compares a weighted median baseline, two
+Each material and deduct target compares a weighted median baseline, two
 ElasticNet settings, two random-forest settings and four ExtraTrees settings. ExtraTrees
 uses 200 trees, leaf sizes 2/10, maximum depth 12/unlimited and one worker.
 It needs no additional dependency. The four configurations add 40 training

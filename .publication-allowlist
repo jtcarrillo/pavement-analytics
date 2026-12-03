@@ -120,6 +120,7 @@ tests/test_model_registry.py
 tests/test_synthetic_benchmark.py
 tests/test_study_reporting.py
 tests/test_report_diagnostics.py
+tests/test_report_exploration.py
 tests/test_report_guide.py
 tests/test_report_lift.py
 tests/test_report_rebuild.py

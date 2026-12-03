@@ -40,6 +40,7 @@ DEFAULTS = {
 }
 PATH_KEYS = ("input_dir", "output_dir", "mapping", "csv_dir", "cache_dir", "deduct_curves", "families", "cdv_curves")
 RAW_DISTRESS = re.compile(r"^\d{2}[LMH]? (deduct|\((Slabs|SqFt|Ft|Count)\))$")
+CODE_END_TARGET = re.compile(r"^\d{2} deduct_total_end$")
 RAW_DEDUCT_HEADER = re.compile(r"^(?P<code>\d{2})[LMH]? deduct$")
 IDENTIFIER_KEYS = {"branchname", "branchid", "networkname", "networkid", "sectionid",
                    "sectionuniqueid", "sectionname", "sectionfrom", "sectionto", "groupid",
@@ -427,9 +428,11 @@ class Pipeline:
         return {"rows": len(df), "enabled": True, "columns_added": len(added),
                 "rows_with_climate": int(coverage.sum()), "successful_downloads": sum(v["successful_downloads"] for v in evidence if v.get("complete") and v.get("returncode") == 0)}, [path, coverage_path, acquisition_path]
 
-    def preserve_family_observability(self, df, surface):
-        """A union-table blank is zero only when the source exported the family."""
-        records, target_counts = [], {}
+    def preserve_deduct_observability(self, df, surface, *, restore_zeros=False, quarantined_sources=None):
+        """Only codes actually exported by an endpoint source can contribute observations."""
+        records = {"family": [], "code": []}
+        counts = {"family": {}, "code": {}}
+        restored = {"family": [], "code": []}
         for when in ("start", "end"):
             schema_column = f"_pipeline_deduct_schema_{when}"
             if schema_column in df:
@@ -440,12 +443,27 @@ class Pipeline:
                 # Full runs always capture per-source schemas before concatenation.
                 headers = sorted(c[:-(len(when) + 1)] for c in df
                                  if c.endswith("_" + when) and RAW_DEDUCT_HEADER.fullmatch(c[:-(len(when) + 1)]))
-                schemas = pd.Series(json.dumps(headers), index=df.index)
+                schemas = pd.Series(json.dumps(headers), index=df.index, dtype=object)
                 origin = "paired_table_header_fallback"
                 if len(df):
                     self.run.warn("DEDUCT_SCHEMA_FALLBACK", f"{surface}/{when}: source schema provenance is absent; only the supplied paired table's exported headers are known.")
+            source_column = f"_source_file_{when}"
+            sources = df[source_column].fillna("<unknown>") if source_column in df else pd.Series("<unknown>", index=df.index)
+            source_schemas = pd.DataFrame({"source": sources, "schema": schemas}).groupby(["source", "schema"], sort=True).groups
+            declared = set(schemas.unique())
+            if quarantined_sources is not None:
+                # Keep the original export declaration even when a source has no
+                # valid pairs left. Its coverage row has zero contributing pairs.
+                excluded = quarantined_sources.copy()
+                if schema_column not in excluded:
+                    excluded[schema_column] = json.dumps(headers)
+                if source_column not in excluded:
+                    excluded[source_column] = "<unknown>"
+                declared.update(excluded[schema_column].unique())
+                for source, schema in excluded[[source_column, schema_column]].itertuples(index=False, name=None):
+                    source_schemas.setdefault((source, schema), df.index[:0])
             parsed = {}
-            for value in schemas.unique():
+            for value in declared:
                 try:
                     headers = json.loads(value)
                     if not isinstance(headers, list) or any(not isinstance(c, str) or not RAW_DEDUCT_HEADER.fullmatch(c) for c in headers):
@@ -453,43 +471,64 @@ class Pipeline:
                 except (TypeError, ValueError):
                     raise ValueError(f"{surface}: invalid source deduct schema provenance") from None
                 parsed[value] = headers
-            source_column = f"_source_file_{when}"
-            sources = df[source_column].fillna("<unknown>") if source_column in df else pd.Series("<unknown>", index=df.index)
-            source_schemas = pd.DataFrame({"source": sources, "schema": schemas})
-            for family, codes in sorted(self.families.items()):
-                name = f"fam_{family} deduct_{when}"
-                details = {schema: family_schema_details(headers, codes) for schema, headers in parsed.items()}
+            exported = {header for headers in parsed.values() for header in headers}
+            codes = sorted({RAW_DEDUCT_HEADER.fullmatch(header).group("code") for header in exported})
+            targets = [("family", family, f"fam_{family} deduct_{when}", members)
+                       for family, members in sorted(self.families.items())]
+            targets.extend(("code", code, f"{code} deduct_total_{when}", [code]) for code in codes)
+            for level, key, name, members in targets:
+                details = {schema: family_schema_details(headers, members) for schema, headers in parsed.items()}
                 observed = schemas.map({schema: item["coverage"] != "unobserved" for schema, item in details.items()}).fillna(False).astype(bool)
                 partial = schemas.map({schema: item["coverage"] == "partial" for schema, item in details.items()}).fillna(False).astype(bool)
+                if restore_zeros and name not in df:
+                    channels = sorted(f"{h}_{when}" for h in exported if RAW_DEDUCT_HEADER.fullmatch(h).group("code") in members)
+                    if channels:
+                        # The original derivation omits all-zero columns. Preserve
+                        # observed zeros as explicit targets, including rare codes.
+                        if observed.any():
+                            df[name] = df[channels].sum(axis=1, min_count=1)
+                            restored[level].append(name)
+                        else:
+                            df[name] = np.nan
                 if name in df:
                     df.loc[~observed, name] = np.nan
                     values = pd.to_numeric(df[name], errors="coerce")
                 else:
                     values = pd.Series(np.nan, index=df.index)
                 finite = np.isfinite(values)
-                target_counts[name] = {"rows": len(df), "observed_rows": int(observed.sum()),
-                                       "unobserved_rows": int((~observed).sum()), "partial_family_rows": int(partial.sum()),
-                                       "finite_target_rows": int(finite.sum())}
-                for (source, schema), subset in source_schemas.groupby(["source", "schema"], sort=True):
-                    indices = subset.index
-                    records.append({"source": source, "endpoint": when, "family": family, "target": name,
-                                    "schema_origin": origin, **details[schema], "rows": len(subset),
-                                    "observed_rows": int(observed.loc[indices].sum()),
-                                    "unobserved_rows": int((~observed.loc[indices]).sum()),
-                                    "finite_target_rows": int(finite.loc[indices].sum()),
-                                    "partial_family_rows": int(partial.loc[indices].sum())})
-        for family in self.families:
-            delta, start, end = (f"fam_{family} deduct_{suffix}" for suffix in ("delta", "start", "end"))
-            if delta in df and start in df and end in df:
-                df[delta] = df[end] - df[start]
-        columns = ["source", "endpoint", "family", "target", "schema_origin", "exported_channels", "observed_codes",
-                   "missing_codes", "coverage", "rows", "observed_rows", "unobserved_rows", "finite_target_rows", "partial_family_rows"]
-        path = self.out / "05_targets" / f"{surface}_family_target_coverage.csv"
-        write_csv(path, pd.DataFrame(records, columns=columns))
-        partial_rows = sum(v["partial_family_rows"] for v in target_counts.values())
+                counts[level][name] = {"rows": len(df), "observed_rows": int(observed.sum()),
+                                       "unobserved_rows": int((~observed).sum()), "finite_target_rows": int(finite.sum())}
+                if level == "family":
+                    counts[level][name]["partial_family_rows"] = int(partial.sum())
+                for (source, schema), indices in source_schemas.items():
+                    row = {"source": source, "endpoint": when, level: key, "target": name,
+                           "schema_origin": origin, **details[schema], "rows": len(indices),
+                           "observed_rows": int(observed.loc[indices].sum()),
+                           "unobserved_rows": int((~observed.loc[indices]).sum()),
+                           "finite_target_rows": int(finite.loc[indices].sum())}
+                    if level == "family":
+                        row["partial_family_rows"] = int(partial.loc[indices].sum())
+                    records[level].append(row)
+        paths = []
+        for level, targets in counts.items():
+            for end in targets:
+                if end.endswith("_end"):
+                    delta, start = end[:-4] + "_delta", end[:-4] + "_start"
+                    if delta in df and start in df and end in df:
+                        df[delta] = df[end] - df[start]
+            columns = ["source", "endpoint", level, "target", "schema_origin", "exported_channels", "observed_codes",
+                       "missing_codes", "coverage", "rows", "observed_rows", "unobserved_rows", "finite_target_rows"]
+            if level == "family":
+                columns.append("partial_family_rows")
+            path = self.out / "05_targets" / f"{surface}_{level}_target_coverage.csv"
+            write_csv(path, pd.DataFrame(records[level], columns=columns))
+            paths.append(path)
+        partial_rows = sum(v["partial_family_rows"] for v in counts["family"].values())
         if partial_rows:
             self.run.warn("PARTIAL_FAMILY_EXPORT", f"{surface}: {partial_rows} family/endpoint observations include only some configured family codes; totals use the exported channels. See the family target coverage audit.", partial_rows)
-        return target_counts, path
+        return {"family_target_coverage": counts["family"], "code_target_coverage": counts["code"],
+                "zero_family_deduct_columns_restored_for_sweep": restored["family"],
+                "zero_code_deduct_columns_restored_for_sweep": restored["code"]}, paths
 
     def derive_targets(self, surface):
         df = read_table(self.path("04_climate", surface))
@@ -498,9 +537,9 @@ class Pipeline:
         if df.empty or self.c["skip_distress"] or not raw:
             if not raw and len(df):
                 self.run.warn("NO_DISTRESS_COLUMNS", f"{surface}: no raw distress columns; pooled targets and PCI may be unavailable.")
-            target_counts, coverage_path = self.preserve_family_observability(df, surface)
+            coverage, coverage_paths = self.preserve_deduct_observability(df, surface)
             write_csv(path, df)
-            return {"rows": len(df), "derived_columns": 0, "family_target_coverage": target_counts}, [path, coverage_path]
+            return {"rows": len(df), "derived_columns": 0, **coverage}, [path, *coverage_paths]
         invalid_count = 0
         blank_count = 0
         invalid_rows = pd.Series(False, index=df.index)
@@ -526,17 +565,22 @@ class Pipeline:
             self.run.warn("AMBIGUOUS_DEDUCT_REPRESENTATION", f"{surface}: {ambiguous.sum()} pairs have simultaneous positive ungraded and graded channels for a code; these pairs are quarantined.", ambiguous.sum())
         # Blank distress cells follow the legacy structural-zero assumption; malformed values are quarantined.
         if blank_count:
-            self.run.warn("DISTRESS_ZERO_FILLED", f"{surface}: {blank_count} blank distress cells zero-filled for the original PCI calculations. Family targets remain unobserved where the source exported no family deduct channel; PCI export-gap checks also apply.", blank_count)
+            self.run.warn("DISTRESS_ZERO_FILLED", f"{surface}: {blank_count} blank distress cells zero-filled for the original PCI calculations. Code and family targets remain unobserved where the source exported no corresponding deduct channel; PCI export-gap checks also apply.", blank_count)
         rejected = self.out / "05_targets" / f"{surface}_invalid_distress.csv"
         write_csv(rejected, read_table(self.path("04_climate", surface)).loc[invalid_rows])
+        quarantined_sources = None
         if invalid_rows.any():
             self.run.warn("INVALID_DISTRESS", f"{surface}: {invalid_count} malformed/negative/out-of-range distress cells; {invalid_rows.sum()} pairs quarantined.", invalid_rows.sum())
+            provenance = [col for col in df if col.startswith(("_source_file_", "_pipeline_deduct_schema_"))]
+            quarantined_sources = df.loc[invalid_rows, provenance].drop_duplicates()
             df = df.loc[~invalid_rows].reset_index(drop=True)
         if df.empty:
-            target_counts, coverage_path = self.preserve_family_observability(df, surface)
+            original_width = len(df.columns)
+            coverage, coverage_paths = self.preserve_deduct_observability(
+                df, surface, restore_zeros=True, quarantined_sources=quarantined_sources)
             write_csv(path, df)
-            return {"rows": 0, "derived_columns": 0, "quarantined_pairs": int(invalid_rows.sum()),
-                    "family_target_coverage": target_counts}, [path, rejected, coverage_path]
+            return {"rows": 0, "derived_columns": len(df.columns) - original_width, "quarantined_pairs": int(invalid_rows.sum()),
+                    **coverage}, [path, rejected, *coverage_paths]
         meta = self.distress.parse_columns(df.columns)
         group = self.c["airfield_col"]
         if group not in df:
@@ -544,18 +588,8 @@ class Pipeline:
         prevalence = self.distress.prevalence(df, meta, group)
         # Keep nonzero derived columns even when rare; min_groups controls warnings, not silent target removal.
         derived, dropped = self.distress.derive(df, meta, self.families, group, min_groups=1)
-        restored = []
-        # The original derivation drops all-zero columns. Keep exported zero
-        # family deducts for an explicit constant-target result in the sweep.
-        # A family with no exported deduct channels is still unobserved.
-        for family, codes in self.families.items():
-            for when in ("start", "end"):
-                name = f"fam_{family} deduct_{when}"
-                channels = meta.loc[meta.code.isin(codes) & meta.measure.eq("deduct") & meta.when.eq(when), "col"].tolist()
-                if name not in derived and channels:
-                    derived[name] = df[channels].sum(axis=1, min_count=1)
-                    restored.append(name)
-        target_counts, coverage_path = self.preserve_family_observability(derived, surface)
+        coverage, coverage_paths = self.preserve_deduct_observability(
+            derived, surface, restore_zeros=True, quarantined_sources=quarantined_sources)
         prevpath = self.out / "05_targets" / f"{surface}_prevalence.csv"
         write_csv(prevpath, prevalence)
         write_csv(path, derived)
@@ -566,9 +600,8 @@ class Pipeline:
         return {"rows": len(derived), "raw_distress_columns": len(raw), "blank_cells_zero_filled": blank_count,
                 "quarantined_pairs": int(invalid_rows.sum()), "derived_columns": len(derived.columns)-len(df.columns),
                 "all_zero_derived_columns_dropped": dropped,
-                "zero_family_deduct_columns_restored_for_sweep": restored,
                 "ambiguous_deduct_pairs": int(ambiguous.sum()),
-                "family_target_coverage": target_counts}, [path, prevpath, rejected, coverage_path]
+                **coverage}, [path, prevpath, rejected, *coverage_paths]
 
     def fit_curves(self):
         inputs = [self.path("05_targets", s) for s in self.c["surfaces"]]
@@ -649,13 +682,32 @@ class Pipeline:
             names.append("DetRatePerYear")
         return names
 
+    def write_model_inputs(self, surface, model, audit, primary, individual):
+        """Save separate label tables with identical predictor and partition columns."""
+        path = self.path("07_modeling", surface)
+        datasets = [(path, individual)]
+        if individual:
+            datasets.append((path.parent / "individual" / path.name, primary))
+        artifacts = []
+        for output, other_targets in datasets:
+            local_audit = audit.copy()
+            local_audit.loc[local_audit.column.isin(other_targets), ["disposition", "reason"]] = [
+                "DROP", "outcome in the other modeling dataset; never a predictor"]
+            auditpath = output.with_name(f"{surface}_feature_audit.csv")
+            write_csv(output, model.drop(columns=other_targets))
+            write_csv(auditpath, local_audit)
+            artifacts.extend([output, auditpath])
+        return artifacts
+
     def modeling(self, surface):
         df = read_table(self.path("06_curated", surface))
-        names = self.target_names(surface)
-        if self.c["target_mode"] == "deduct_families" and surface in self.c["targets"] and self.c["targets"][surface] != names:
+        primary = self.target_names(surface)
+        individual = []
+        if self.c["target_mode"] == "deduct_families":
+            individual = sorted(c for c in df if CODE_END_TARGET.fullmatch(c))
+        names = [*primary, *individual]
+        if self.c["target_mode"] == "deduct_families" and surface in self.c["targets"] and self.c["targets"][surface] != primary:
             self.run.warn("AUTOTARGET_OVERRIDE", f"{surface}: the legacy target list was replaced by the configured full target sweep.")
-        path = self.path("07_modeling", surface)
-        auditpath = self.out / "07_modeling" / f"{surface}_feature_audit.csv"
         rejectedpath = self.out / "07_modeling" / f"{surface}_rejected_rows.csv"
         eligibilitypath = self.out / "07_modeling" / f"{surface}_target_eligibility.csv"
         for name in names:
@@ -664,13 +716,14 @@ class Pipeline:
                     raise ValueError(f"{surface}: explicitly requested target {name!r} is absent")
                 df[name] = np.nan
         if df.empty:
-            write_csv(path, pd.DataFrame(columns=[*names, "delta_days", "partition_airfield", "partition_section", "_pipeline_model_row"]))
-            write_csv(auditpath, pd.DataFrame([{"column": name, "disposition": "TARGET", "reason": "declared target"} for name in names]))
+            model = pd.DataFrame(columns=[*names, "delta_days", "partition_airfield", "partition_section", "_pipeline_model_row"])
+            audit = pd.DataFrame([{"column": name, "disposition": "TARGET", "reason": "declared target"} for name in names])
+            artifacts = self.write_model_inputs(surface, model, audit, primary, individual)
             write_csv(rejectedpath, pd.DataFrame(columns=["exclusion_reason"]))
             write_csv(eligibilitypath, pd.DataFrame(columns=["source_row", "target", "eligible", "reason"]))
-            return {"rows": 0, "features": 0, "trainable": False,
+            return {"rows": 0, "features": 0, "trainable": False, "individual_targets": individual,
                     "targets": {name: {"count": 0, "distinct": 0} for name in names},
-                    "target_trainable": {name: False for name in names}}, [path, auditpath, rejectedpath, eligibilitypath]
+                    "target_trainable": {name: False for name in names}}, [*artifacts, rejectedpath, eligibilitypath]
         for col in ["delta_days", self.c["airfield_col"], "SectionUniqueID"]:
             if col not in df:
                 raise ValueError(f"{surface}: required model column {col!r} absent")
@@ -699,9 +752,10 @@ class Pipeline:
                 gap = df[gapcols].eq(1).any(axis=1)
                 target_reason.loc[gap & target_reason.eq("")] = "pci_export_gap"
             y.loc[target_reason.ne(""), name] = np.nan
-            eligibility.extend({"source_row": int(index), "target": name, "eligible": not why,
-                                "reason": why or "eligible"} for index, why in target_reason.items())
-        write_csv(eligibilitypath, pd.DataFrame(eligibility))
+            eligible = target_reason.eq("")
+            eligibility.append(pd.DataFrame({"source_row": df.index, "target": name, "eligible": eligible,
+                                             "reason": target_reason.mask(eligible, "eligible")}))
+        write_csv(eligibilitypath, pd.concat(eligibility, ignore_index=True))
         rejected = df.loc[reason.ne("")].copy()
         rejected["exclusion_reason"] = reason[reason.ne("")]
         write_csv(rejectedpath, rejected)
@@ -737,8 +791,7 @@ class Pipeline:
                                       for a, section in zip(model.partition_airfield, model.partition_section)]
         model["_pipeline_model_row"] = usable.index.to_numpy()
         audit = pd.concat([audit, pd.DataFrame([{"column": "_pipeline_model_row", "disposition": "PARTITION", "reason": "curated row identity only; never a predictor"}])], ignore_index=True)
-        write_csv(path, model)
-        write_csv(auditpath, audit)
+        artifacts = self.write_model_inputs(surface, model, audit, primary, individual)
         features = audit.loc[audit.disposition.eq("KEEP"), "column"].tolist()
         group_count = model.partition_airfield.nunique()
         required_groups = self.c["dr_cv_reps"] + (1 if self.c["dr_holdout_pct"] > 0 else 0)
@@ -768,8 +821,8 @@ class Pipeline:
             self.run.warn("SPARSE_FEATURES", f"{surface}: {len(sparse)} retained features are at least 50% missing.", len(sparse))
         return {"input_rows": len(df), "rows": len(model), "rows_excluded": len(rejected),
                 "exclusion_reasons": reason[reason.ne("")].value_counts().to_dict(),
-                "features": len(features), "airfield_groups": group_count, "targets": target_stats,
-                "target_trainable": target_trainable, "trainable": any(target_trainable.values())}, [path, auditpath, rejectedpath, profilepath, eligibilitypath]
+                "features": len(features), "airfield_groups": group_count, "targets": target_stats, "individual_targets": individual,
+                "target_trainable": target_trainable, "trainable": any(target_trainable.values())}, [*artifacts, rejectedpath, profilepath, eligibilitypath]
 
     def partitions(self):
         """Freeze one plan before target filtering and local model fitting."""
@@ -822,34 +875,48 @@ class Pipeline:
         assignments = plan.set_index("group_id").fold.to_dict()
         readiness = {}
         for surface, frame in frames.items():
-            frame["partition_fold"] = frame.partition_airfield.map(assignments).astype(int)
-            audit = read_table(self.out / "07_modeling" / f"{surface}_feature_audit.csv")
-            for name in ("partition_original_airfield", "partition_fold"):
-                audit = pd.concat([audit, pd.DataFrame([{"column": name, "disposition": "PARTITION", "reason": "shared validation metadata; never a predictor"}])], ignore_index=True)
-            output = self.out / "07_modeling" / "partitioned" / f"{surface}.csv"
-            auditpath = output.with_name(f"{surface}_feature_audit.csv")
-            write_csv(output, frame)
-            write_csv(auditpath, audit)
-            artifacts.extend([output, auditpath])
+            folder = self.out / "07_modeling"
+            inputs = [(folder, frame)]
+            code_table = folder / "individual" / f"{surface}.csv"
+            if code_table.is_file():
+                individual = read_table(code_table)
+                if (not individual._pipeline_model_row.equals(frame._pipeline_model_row)
+                        or not individual.partition_section.equals(frame.partition_section)
+                        or not individual.partition_airfield.equals(frame.partition_original_airfield)
+                        or not individual.delta_days.equals(frame.delta_days)):
+                    raise ValueError(f"{surface}: individual and primary modeling rows differ")
+                individual["partition_original_airfield"] = frame.partition_original_airfield
+                individual["partition_airfield"] = frame.partition_airfield
+                inputs.append((code_table.parent, individual))
             readiness[surface] = {}
-            feature_columns = audit.loc[audit.disposition.eq("KEEP"), "column"].tolist()
-            for target in self.target_names(surface):
-                valid = frame.loc[np.isfinite(pd.to_numeric(frame[target], errors="coerce"))]
-                train = valid.loc[valid.partition_fold.ne(-1)]
-                hold = valid.loc[valid.partition_fold.eq(-1)]
-                folds_present = set(train.partition_fold.unique())
-                varying = any(train[feature].nunique(dropna=True) > 1 for feature in feature_columns)
-                ready = bool(varying and len(hold) and train[target].nunique() >= 2
-                             and train.partition_airfield.nunique() >= self.c["dr_cv_reps"]
-                             and folds_present == set(range(self.c["dr_cv_reps"])))
-                reason = ("no_valid_target" if valid.empty else "constant_target" if train[target].nunique() < 2
-                          else "no_varying_features" if not varying else "missing_holdout" if hold.empty
-                          else "insufficient_fold_coverage" if folds_present != set(range(self.c["dr_cv_reps"]))
-                          else "insufficient_groups" if train.partition_airfield.nunique() < self.c["dr_cv_reps"]
-                          else "ready")
-                readiness[surface][target] = {"trainable": ready, "status": reason, "development_rows": len(train),
-                                               "holdout_rows": len(hold), "development_groups": int(train.partition_airfield.nunique()),
-                                               "holdout_groups": int(hold.partition_airfield.nunique())}
+            for source, frame in inputs:
+                frame["partition_fold"] = frame.partition_airfield.map(assignments).astype(int)
+                audit = read_table(source / f"{surface}_feature_audit.csv")
+                for name in ("partition_original_airfield", "partition_fold"):
+                    audit = pd.concat([audit, pd.DataFrame([{"column": name, "disposition": "PARTITION", "reason": "shared validation metadata; never a predictor"}])], ignore_index=True)
+                output = folder / "partitioned" / source.relative_to(folder) / f"{surface}.csv"
+                auditpath = output.with_name(f"{surface}_feature_audit.csv")
+                write_csv(output, frame)
+                write_csv(auditpath, audit)
+                artifacts.extend([output, auditpath])
+                feature_columns = audit.loc[audit.disposition.eq("KEEP"), "column"].tolist()
+                for target in audit.loc[audit.disposition.eq("TARGET"), "column"]:
+                    valid = frame.loc[np.isfinite(pd.to_numeric(frame[target], errors="coerce"))]
+                    train = valid.loc[valid.partition_fold.ne(-1)]
+                    hold = valid.loc[valid.partition_fold.eq(-1)]
+                    folds_present = set(train.partition_fold.unique())
+                    varying = any(train[feature].nunique(dropna=True) > 1 for feature in feature_columns)
+                    ready = bool(varying and len(hold) and train[target].nunique() >= 2
+                                 and train.partition_airfield.nunique() >= self.c["dr_cv_reps"]
+                                 and folds_present == set(range(self.c["dr_cv_reps"])))
+                    reason = ("no_valid_target" if valid.empty else "constant_target" if train[target].nunique() < 2
+                              else "no_varying_features" if not varying else "missing_holdout" if hold.empty
+                              else "insufficient_fold_coverage" if folds_present != set(range(self.c["dr_cv_reps"]))
+                              else "insufficient_groups" if train.partition_airfield.nunique() < self.c["dr_cv_reps"]
+                              else "ready")
+                    readiness[surface][target] = {"trainable": ready, "status": reason, "development_rows": len(train),
+                                                   "holdout_rows": len(hold), "development_groups": int(train.partition_airfield.nunique()),
+                                                   "holdout_groups": int(hold.partition_airfield.nunique())}
         auditpath = self.out / "07_modeling" / "partition_audit.json"
         payload = {"declared_groups": len(group_parent), "validation_groups": len(plan),
                    "grouping": "declared groups joined at identical input coordinates",
