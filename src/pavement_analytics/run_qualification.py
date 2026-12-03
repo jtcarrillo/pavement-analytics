@@ -134,6 +134,21 @@ def _render(out, report, checks):
     (out/"qualification.html").write_text(html, encoding="utf-8")
 
 
+def _qualification_source(folder, surface, rows):
+    source = _read(folder / f"{surface}.csv", dtype=str)
+    positions = pd.to_numeric(rows.model_csv_row, errors="raise").astype(int) - 2
+    if len(rows) != len(source) or set(positions) != set(range(len(source))) or rows.row_id.duplicated().any():
+        raise SafeError("QUALIFICATION_ROW_MAP_INVALID")
+    ordered = rows.set_index(positions).loc[range(len(source))]
+    if "_pipeline_model_row" in source:
+        curated_rows = pd.to_numeric(source["_pipeline_model_row"], errors="coerce")
+        if (curated_rows.isna().any() or curated_rows.duplicated().any()
+                or not np.array_equal(curated_rows, pd.to_numeric(ordered.curated_row, errors="coerce"))):
+            raise SafeError("QUALIFICATION_ROW_MAP_INVALID")
+    source.index = ordered.row_id.to_numpy(int)
+    return source
+
+
 def audit_full_run(pipeline, report, cfg, setup, out, *, progress=None, private_pilot=False):
     """Recheck a verified run; leave scientific/private release review pending."""
     pipeline, out = Path(pipeline), Path(out)
@@ -172,12 +187,9 @@ def audit_full_run(pipeline, report, cfg, setup, out, *, progress=None, private_
     checks, task_support, oof_counts = [], [], Counter()
     with ModelRuntime(out, model_options({**cfg.get("local_model_options", {}), "comparisons": False}), progress) as runtime:
         for surface in cfg["surfaces"]:
-            source = _read(pipeline/"07_modeling/partitioned"/(surface+".csv"), dtype=str)
+            folder = pipeline / "07_modeling" / "partitioned"
             rows = mapping.loc[mapping.material.eq(surface)]
-            positions = pd.to_numeric(rows.model_csv_row, errors="raise").astype(int)-2
-            if len(rows) != len(source) or set(positions) != set(range(len(source))) or rows.row_id.duplicated().any():
-                raise SafeError("QUALIFICATION_ROW_MAP_INVALID")
-            source.index = rows.set_index(positions).loc[range(len(source)), "row_id"].to_numpy(int)
+            sources = {"family": _qualification_source(folder, surface, rows)}
             for summary in [s for s in saved["summaries"] if s["material"] == surface]:
                 target = summary["target"]
                 if not ID_PATTERN.fullmatch(target):
@@ -187,6 +199,14 @@ def audit_full_run(pipeline, report, cfg, setup, out, *, progress=None, private_
                 if len(matches) != 1:
                     raise SafeError("QUALIFICATION_TARGET_MAP_INVALID")
                 column = matches.original_target.iloc[0]
+                dataset = matches.iloc[0].get("target_dataset", "family")
+                if dataset not in {"family", "individual"} or summary.get("target_dataset", "family") != dataset:
+                    raise SafeError("QUALIFICATION_TARGET_DATASET_MISMATCH")
+                if dataset not in sources:
+                    sources[dataset] = _qualification_source(folder / dataset, surface, rows)
+                source = sources[dataset]
+                if column not in source:
+                    raise SafeError("QUALIFICATION_TARGET_DATASET_MISMATCH")
                 target_kind = "signed_pci_rate" if column == "DetRatePerYear" else "deduct_total"
                 if (summary.get("target_kind", "deduct_total") != target_kind
                         or matches.iloc[0].get("target_kind", "deduct_total") != target_kind):
@@ -194,7 +214,7 @@ def audit_full_run(pipeline, report, cfg, setup, out, *, progress=None, private_
                 task_support.append({"material": surface, **{k: summary.get(k) for k in ("target", "status", "valid_target_rows",
                     "valid_target_groups", "holdout_rows", "holdout_groups", "nonzero_fraction", "mae_skill", "rmse_skill",
                     "selection_metric", "baseline_candidate", "baseline_family", "importance_reliable")},
-                    "original_target": column, "target_kind": target_kind})
+                    "original_target": column, "target_kind": target_kind, "target_dataset": dataset})
                 if not (root/"model.joblib").is_file():
                     continue
                 declared = read_json(models/"materials"/surface/"features.json")

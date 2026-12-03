@@ -109,11 +109,28 @@ def feature_guide(audit, features, climate_features):
         names = set(features)
         lead = (f'<strong>{len(names)} admitted predictors for this material, '
                 f'including {len(names.intersection(climate_features))} climate predictors.</strong> ')
-    return (f'<p>{lead}{process}</p><p>The full predictor set enters the model search. The comparison '
-            'without climate uses the remaining predictors. The displayed permutation ranking is calculated '
-            'after fitting. There is no automatic top-k selection by that ranking. Elastic Net can shrink '
-            'coefficients to zero, and tree models select variables at individual splits. '
-            'Imputation and encoding are fitted on each training fold.</p>')
+    guide = (f'<p>{lead}{process}</p><p>The full predictor set enters the model search. The comparison '
+             'without climate uses the remaining predictors. The displayed permutation ranking is calculated '
+             'after fitting. There is no automatic top-k selection by that ranking. Elastic Net can shrink '
+             'coefficients to zero, and tree models select variables at individual splits. '
+             'Imputation and encoding are fitted on each training fold.</p>')
+    if original:
+        guide += ('<h3>Inspection duration and weighting</h3>'
+                  '<p><code>delta_days</code> is the number of days from the starting inspection to the ending '
+                  'inspection. For <code>DetRatePerYear</code>, the calculation is '
+                  '365 × (ending PCI − starting PCI) / <code>delta_days</code>. Ending deduct targets keep '
+                  'their original units of deduct points.</p>'
+                  '<p>The full pipeline uses <code>delta_days</code> as the sample weight for rate and deduct '
+                  'model fitting, cross-validation scores and holdout MAE, RMSE and R². A 730-day pair carries '
+                  'twice the weight of a 365-day pair within the same scoring set. The top-five table also '
+                  'weights the holdout target mean and median by duration. Histogram counts, association '
+                  'counts and the median observed rate within each duration band give each row equal weight.</p>'
+                  '<p>The predictor list excludes <code>delta_days</code> and the weather coverage field '
+                  '<code>IntervalYears</code>. Cumulative climate features can still reflect the length of the '
+                  'interval. Models using observed interval weather describe the period between inspections. '
+                  'A forecast made at the starting inspection would need a defined prediction horizon and '
+                  'weather inputs available at that time.</p>')
+    return guide
 
 
 # Keys are generated column labels (before the full pipeline’s date-window suffix).

@@ -45,6 +45,8 @@ class StudyReportingTests(unittest.TestCase):
         self.assertAlmostEqual(summary.holdout_rmse, np.sqrt(2.))
         self.assertAlmostEqual(summary.baseline_rmse, np.sqrt(31.))
         self.assertAlmostEqual(summary.baseline_mae, 4.5)
+        self.assertAlmostEqual(summary.holdout_target_mean, 4.5)
+        self.assertAlmostEqual(summary.holdout_target_median, 0.)
         self.assertAlmostEqual(summary.mae_skill, 1 - 1 / 4.5)
         self.assertAlmostEqual(summary.nonclimate_mae, 3.5)
         self.assertAlmostEqual(summary.climate_added_skill, 1 - 1 / 3.5)
@@ -162,6 +164,56 @@ class StudyReportingTests(unittest.TestCase):
         self.assertNotIn("model5_nonclimate", impact)
         self.assertIn("model5_nonclimate", others)
         self.assertIn("model0_all", others)
+
+    def test_ranked_models_use_exact_weighted_holdout_scores_and_observations(self):
+        comparisons = [{"candidate": "tree", "feature_set": feature_set, "comparison_status": "completed",
+                        "holdout_rows": 3, "cv_mae_skill": .9, "holdout_r2": .123,
+                        "holdout_mae": 8, "holdout_rmse": 9}
+                       for feature_set in ("all", "nonclimate")]
+        comparisons.extend([{**comparisons[0], "candidate": "partial"},
+                            {**comparisons[0], "candidate": "no_export"}])
+        pd.DataFrame(comparisons).to_csv(self.task / "candidate_comparisons.csv", index=False)
+        # Distinct predictor sets for one candidate must retain their own prediction errors.
+        held = pd.DataFrame({"row_id": [1, 2, 3], "actual": [0., 2., 8.], "weight": [1., 3., 1.],
+                             "candidate": "tree", "feature_set": "all", "prediction": [0., 2., 8.]})
+        pd.concat([held, held.assign(feature_set="nonclimate", prediction=2.8),
+                   held.iloc[:1].assign(candidate="partial")]).to_csv(
+                       self.task / "candidate_predictions.csv", index=False)
+        build_study_report(self.out, [self.summary], {})
+        html = (self.out / "dashboard.html").read_text()
+        section = lambda name: html.split(f'<section id="{name}">')[1].split("</section>")[0]
+        top = section("top-models")
+        self.assertIn('Holdout R²', top)
+        self.assertIn('Target mean', top)
+        self.assertIn('Target median', top)
+        def cells(*values):
+            return ''.join('<td>' + value + '</td>' for value in values)
+        self.assertIn(cells("tree", "all", "90.0%", "0.000", "0.000", "1.000", "2.800", "2.000"), top)
+        self.assertIn(cells("tree", "nonclimate", "90.0%", "2.713", "2.080", "0.000", "2.800", "2.000"), top)
+        # Saved comparison scores remain usable when a candidate export is absent or truncated.
+        for name in ("partial", "no_export"):
+            self.assertIn(cells(name, "all", "90.0%", "9.000", "8.000", "0.123", "—", "—"), top)
+        self.assertIn(cells("0.000", "0.000", "1.000", "2.800", "2.000"), section("top-impact"))
+        self.assertIn(cells("5.568", "4.500", "-0.253", "4.500", "0.000"), section("other-models"))
+
+    def test_historical_summary_preserves_cv_metric_and_selected_r2_without_predictions(self):
+        (self.task / 'holdout_predictions.csv').unlink()
+        self.summary.update(holdout_r2=.25, holdout_rmse=8., holdout_mae=6.)
+        build_study_report(self.out, [self.summary], {})
+        html = (self.out / "dashboard.html").read_text()
+        top = html.split('<section id="top-models">')[1].split("</section>")[0]
+        self.assertIn('<td>rf_2</td><td>all</td><td>75.0%</td><td>8.000</td><td>6.000</td>'
+                      '<td>0.250</td><td>—</td><td>—</td>', top)
+
+    def test_constant_fractional_outcomes_have_undefined_r2(self):
+        self.predictions["actual"] = 0.1
+        self.predictions["weight"] = [1., 1., 1.]
+        self.predictions.to_csv(self.task / "holdout_predictions.csv", index=False)
+        build_study_report(self.out, [self.summary], {})
+        scores = pd.read_csv(self.out / "target_summary.csv").iloc[0]
+        self.assertTrue(pd.isna(scores.holdout_r2))
+        self.assertAlmostEqual(scores.holdout_target_mean, .1)
+        self.assertAlmostEqual(scores.holdout_target_median, .1)
 
     def _signed_rate_task(self):
         task = self.out / 'materials/PCC/DetRatePerYear'

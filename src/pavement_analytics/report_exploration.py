@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from html import escape
-from math import ceil, sqrt
+from math import ceil, floor, log10, sqrt
 
 import numpy as np
 import pandas as pd
@@ -12,10 +12,15 @@ from .study_modeling import FeatureCleaner
 from .world_land import BOUNDARY_PATH, LAND_PATH
 
 
-def _matrix(values, counts, rows, columns, labels):
+def _matrix(values, counts, rows, columns, labels, numeric):
     if not rows or not columns:
         return '<p class="empty">No comparable fields available.</p>'
-    header = ''.join(f'<th scope="col">{escape(str(labels.get(col, col)))}</th>' for col in columns)
+
+    def heading(name):
+        kind = "numeric" if name in numeric else "categorical"
+        return f'{escape(str(labels.get(name, name)))} <small>({kind})</small>'
+
+    header = ''.join(f'<th scope="col">{heading(col)}</th>' for col in columns)
     body = []
     for name in rows:
         cells = []
@@ -31,35 +36,187 @@ def _matrix(values, counts, rows, columns, labels):
             else:
                 cell = f'<td title="{count:,} complete pairs">—</td>'
             cells.append(cell)
-        body.append(f'<tr><th scope="row">{escape(str(labels.get(name, name)))}</th>{"".join(cells)}</tr>')
+        body.append(f'<tr><th scope="row">{heading(name)}</th>{"".join(cells)}</tr>')
     return (f'<div class="table-wrap matrix" tabindex="0"><table><thead><tr><th>Feature</th>{header}'
             f'</tr></thead><tbody>{"".join(body)}</tbody></table></div>')
 
 
+def _categorical_association(a, b, numeric_b):
+    """Correlation ratio for a numeric response, bias-corrected Cramér’s V otherwise."""
+    valid = a.notna() & b.notna()
+    if valid.sum() < 3:
+        return np.nan
+    groups, levels = pd.factorize(a[valid])
+    n = len(groups)
+    if len(levels) < 2:
+        return np.nan
+    group_sizes = np.bincount(groups)
+    if numeric_b:
+        y = b[valid].to_numpy(dtype=float)
+        if y.min() == y.max():
+            return np.nan
+        # Shift before calculating means so a nearly constant series retains its variation.
+        y = y / np.abs(y).max()
+        y -= y[0]
+        y -= y.mean()
+        group_means = np.bincount(groups, weights=y) / group_sizes
+        return sqrt(min(1., np.dot(group_sizes, group_means ** 2) / np.dot(y, y)))
+
+    others, other_levels = pd.factorize(b[valid])
+    r, k = len(levels), len(other_levels)
+    if k < 2:
+        return np.nan
+    # Sum observed²/expected over occupied cells only. A dense cross-tab of
+    # high-cardinality fields can be orders of magnitude larger than the input.
+    cells, observed = np.unique(groups.astype(np.int64) * k + others, return_counts=True)
+    expected = group_sizes[cells // k].astype(float) * np.bincount(others)[cells % k] / n
+    phi2 = (np.sum(observed.astype(float) ** 2 / expected) - n) / n
+    corrected = max(0., phi2 - (r - 1) * (k - 1) / (n - 1))
+    denom = min((r - 1) * (n - r), (k - 1) * (n - k)) / (n - 1)
+    return sqrt(min(1., corrected / denom)) if denom > 0 else np.nan
+
+
 def _associations(clean, features, targets, labels):
     numeric = clean.select_dtypes(include=np.number)
-    rho = numeric.corr(method="spearman", min_periods=3)
+    fields = [*features, *targets]
+    values = numeric.corr(method="spearman", min_periods=3).reindex(index=fields, columns=fields)
     present = clean.notna().to_numpy(dtype=np.int64)
     counts = pd.DataFrame(present.T @ present, index=clean.columns, columns=clean.columns)
-    values = rho.reindex(index=features, columns=targets)
-    # Correlation ratio gives nominal predictors a meaningful, unsigned association.
-    for name in set(features) - set(numeric):
-        for target in targets:
-            pair = clean[[name, target]].dropna()
-            if len(pair) < 3 or pair[name].nunique() < 2:
+    categorical = [name for name in features if name not in numeric]
+    for i, name in enumerate(categorical):
+        observed = counts.at[name, name]
+        if observed >= 3 and 1 < clean[name].nunique() < observed:
+            values.at[name, name] = 1.
+        for col in [*numeric.columns, *categorical[i+1:]]:
+            value = _categorical_association(clean[name], clean[col], col in numeric)
+            values.at[name, col] = values.at[col, name] = value
+
+    entries = [('All feature pairs', _matrix(values, counts, features, features, labels, numeric))]
+    if targets:
+        ordered = values.loc[features, targets].abs().max(axis=1).sort_values(
+            ascending=False, kind="stable").index.tolist()
+        entries.append(('Features and targets', _matrix(values, counts, ordered, targets, labels, numeric)))
+    return picker('Association view', entries)
+
+
+def _number_labels(values):
+    """Use the shortest common precision that distinguishes adjacent ticks."""
+    for digits in (3, 4, 5, 6, 9, 12, 17):
+        labels = [format(value, f'.{digits}g') for value in values]
+        if len(set(labels)) == len(labels):
+            break
+    return labels
+
+
+def _bin_edges(low, high, bins, below, above):
+    """Snap to a legible measurement grid where floating-point resolution permits."""
+    width = high / bins - low / bins
+    if 1e-300 <= width <= 1e300 and max(abs(low), abs(high)) / width < 1e12:
+        unit = 10. ** floor(log10(width))
+        for multiple in (1, 2, 2.5, 5, 10, 20):
+            step = unit * multiple
+            if step < width:
                 continue
-            y = pair[target]
-            total = ((y - y.mean()) ** 2).sum()
-            if total > 0:
-                means = y.groupby(pair[name]).transform("mean")
-                values.at[name, target] = min(1., sqrt(((means - y.mean()) ** 2).sum() / total))
-    ordered = values.abs().max(axis=1).sort_values(ascending=False, kind="stable").index.tolist()
-    html = _matrix(values, counts, ordered, targets, labels)
-    numeric_features = [name for name in features if name in numeric]
-    if len(numeric_features) > 1:
-        html += ('<details><summary>Numeric feature-to-feature associations</summary>'
-                 + _matrix(rho, counts, numeric_features, numeric_features, labels) + '</details>')
-    return html
+            first, last = floor(low / step), ceil(high / step)
+            if last-first > 24:
+                continue
+            edges = np.arange(first, last+1, dtype=float) * step
+            if (edges[0] <= low and edges[-1] >= high and
+                    (below is None or below[1] < edges[0]) and (above is None or above[0] > edges[-1])):
+                return edges
+    fractions = np.linspace(0., 1., bins+1)
+    return np.unique(np.clip((1 - fractions) * low + fractions * high, low, high))
+
+
+def _histogram(values):
+    """Return display ticks, bin descriptions/counts, and both explicitly counted tails."""
+    unique, sizes = np.unique(values, return_counts=True)
+    below = above = None
+    if len(unique) > 8:
+        # Use a dimensionless scale so a large measurement unit cannot overflow
+        # the IQR or the calculation of the number of equal-width bins.
+        scale = max(abs(unique[0]), abs(unique[-1]))
+        scaled = values / scale
+        q1, q3 = np.quantile(scaled, [.25, .75])
+        iqr = q3 - q1
+        if iqr > 0 and scaled.max() - scaled.min() > 8 * iqr:
+            low_tail = scaled < q1 - 3 * iqr
+            high_tail = scaled > q3 + 3 * iqr
+            if low_tail.any():
+                below = (values[low_tail].min(), values[low_tail].max(), int(low_tail.sum()))
+            if high_tail.any():
+                above = (values[high_tail].min(), values[high_tail].max(), int(high_tail.sum()))
+            values = values[~(low_tail | high_tail)]
+            unique, sizes = np.unique(values, return_counts=True)
+
+    if len(unique) <= 8:
+        labels = _number_labels(unique)
+        return labels, labels, sizes, True, below, above
+
+    scaled = values / max(abs(unique[0]), abs(unique[-1]))
+    q1, q3 = np.quantile(scaled, [.25, .75])
+    # Freedman–Diaconis, bounded to remain legible on a compact dashboard.
+    width = 2 * (q3 - q1) / np.cbrt(len(values))
+    bins = min(24., (scaled.max() - scaled.min()) / width) if width > 0 else sqrt(len(values))
+    edges = _bin_edges(float(unique[0]), float(unique[-1]), max(4, min(24, ceil(bins))), below, above)
+    sizes, _ = np.histogram(values, bins=edges)
+    labels = _number_labels(edges)
+    ranges = [f'[{lo}, {hi}{"]" if i == len(sizes)-1 else ")"}'
+              for i, (lo, hi) in enumerate(zip(labels, labels[1:]))]
+    return labels, ranges, sizes, False, below, above
+
+
+def _numeric_distribution(name, values, axis):
+    zeros = np.count_nonzero(values == 0)
+    count = len(values)
+    parts = []
+    split_zero = 0 < zeros < count and zeros * 2 >= count
+    if split_zero:
+        share = f'{zeros/count:.2%}' if zeros/count < .99995 else 'over 99.99%'
+        parts.append(f'<p><strong>Exactly zero · {zeros:,} of {count:,} observed ({share})</strong>'
+                     f'The chart shows {count-zeros:,} nonzero {"observation" if count-zeros == 1 else "observations"}.</p>')
+        values = values[values != 0]
+    ticks, bins, heights, discrete, below, above = _histogram(values)
+    parts.append(f'<svg viewBox="0 0 480 178" role="img" aria-label="Histogram of {escape(str(name))}">')
+    left, right, top, bottom = 52, 452, 28, 123
+    width = (right-left) / len(heights)
+    maximum = int(max(heights))
+    parts.append(f'<text x="{left}" y="17">Rows</text>')
+    for n in sorted({0, maximum//2, maximum}):
+        y = bottom - (bottom-top)*n/maximum
+        parts.append(f'<path d="M{left} {y:.2f}H{right}" stroke="#c8d4d7"/>'
+                     f'<text x="{left-5}" y="{y+4:.2f}" text-anchor="end">{n:,}</text>')
+    for i, (label, size) in enumerate(zip(bins, heights)):
+        height = (bottom-top) * size / maximum
+        gap = width - min(width * .8, 54) if discrete else min(1., width * .05)
+        parts.append(f'<rect x="{left+i*width+gap/2:.2f}" y="{bottom-height:.2f}" '
+                     f'width="{width-gap:.2f}" height="{height:.2f}" fill="#137b78">'
+                     f'<title>{label} · {size:,} {"row" if size == 1 else "rows"}</title></rect>')
+    # Long exact decimals need extra space, especially on nearly constant columns.
+    max_ticks = max(2, min(7, int((right-left)/(10+8*max(map(len, ticks))))))
+    indices = np.unique(np.rint(np.linspace(0, len(ticks)-1, min(len(ticks), max_ticks))).astype(int))
+    for i in indices:
+        x = left + (i + (.5 if discrete else 0)) * width
+        anchor = 'middle' if discrete else {0: 'start', len(ticks)-1: 'end'}.get(i, 'middle')
+        parts.append(f'<path d="M{x:.2f} {bottom}v4" stroke="#738693"/>'
+                     f'<text x="{x:.2f}" y="{bottom+18}" text-anchor="{anchor}">{ticks[i]}</text>')
+    parts.append(f'<text x="{(left+right)/2:.0f}" y="167" text-anchor="middle">{axis}</text></svg>')
+    parts.append('<small>One bar per distinct value.</small>' if discrete else
+                 '<small>Equal-width bins. Each bin includes its lower edge. The last also includes its upper edge.</small>')
+    rows = [(label, int(size)) for label, size in zip(bins, heights)]
+    for side, tail in [('Lower', below), ('Upper', above)]:
+        if tail:
+            low, high, size = tail
+            label = ' to '.join(_number_labels([low, high])) if low != high else f'{low:.6g}'
+            parts.append(f'<small>{side} tail outside the plotted range · {size:,} {"row" if size == 1 else "rows"} ({label}).</small>')
+            rows.append((f'{side} tail · {label}', size))
+    if split_zero:
+        rows.insert(0, ('Exactly zero', zeros))
+    table = ''.join(f'<tr><td>{label}</td><td>{size:,}</td></tr>' for label, size in rows)
+    parts.append('<details><summary>Bin counts</summary><div class="table-wrap"><table><thead><tr>'
+                 f'<th>Observed value or interval</th><th>Rows</th></tr></thead><tbody>{table}</tbody>'
+                 '</table></div></details>')
+    return ''.join(parts)
 
 
 def _distribution(name, series, role):
@@ -69,24 +226,15 @@ def _distribution(name, series, role):
     if not count:
         parts.append('<p class="empty">No observed values.</p>')
     elif pd.api.types.is_numeric_dtype(series):
-        low, high = float(available.min()), float(available.max())
-        if low == high:
-            heights, edges = [count], [low, high]
-        else:
-            fractions = np.linspace(0., 1., min(18, int(np.ceil(sqrt(count)))) + 1)
-            # Nearly constant columns can span fewer floating-point values than requested bins.
-            edges = np.unique(np.clip((1 - fractions)*low + fractions*high, low, high))
-            heights, _ = np.histogram(available.to_numpy(dtype=float), bins=edges)
-        width = 240 / len(heights)
-        parts.append(f'<svg viewBox="0 0 264 108" role="img" aria-label="Histogram of {escape(str(name))}">')
-        for i, height in enumerate(heights):
-            pixels = 68 * height / max(heights)
-            parts.append(f'<rect x="{12+i*width:.2f}" y="{78-pixels:.2f}" width="{width*.94:.2f}" '
-                         f'height="{pixels:.2f}" fill="#16827d"><title>{edges[i]:.5g} to '
-                         f'{edges[i+1]:.5g}: {height:,} rows</title></rect>')
-        parts.append(f'<path d="M12 79H252" stroke="#738693"/><text x="12" y="99">{edges[0]:.4g}</text>'
-                     f'<text x="252" y="99" text-anchor="end">{edges[-1]:.4g}</text>'
-                     f'<text x="252" y="11" text-anchor="end">Peak {max(heights):,}</text></svg>')
+        key = str(series.name).lower()
+        axis = 'Observed value'
+        if key == 'detrateperyear':
+            axis = 'Annual PCI change (PCI points/year)'
+        elif 'deduct' in key or key.startswith('level_'):
+            axis = 'Deduct points'
+        elif key in {'pci', 'pci_start', 'pci_end'}:
+            axis = 'PCI points'
+        parts.append(_numeric_distribution(name, available.to_numpy(dtype=float), axis))
     else:
         counts = available.value_counts()
         entries = list(counts.head(8).items())
@@ -102,8 +250,8 @@ def _distribution(name, series, role):
 
 # Fixed bins make a color mean the same number of pairs in every material and region.
 _COUNT_BANDS = (
-    (9, "1–9", "#c6dbef"), (49, "10–49", "#6baed6"), (199, "50–199", "#3182bd"),
-    (999, "200–999", "#08519c"), (float("inf"), "1,000+", "#08254b"),
+    (9, "1–9", "#fff18a"), (49, "10–49", "#f9a03f"), (199, "50–199", "#d6496d"),
+    (999, "200–999", "#843897"), (float("inf"), "1,000+", "#2d125d"),
 )
 
 
@@ -173,8 +321,8 @@ def _region_panel(name, bounds, points, geography, opened):
     table = []
     for (lat, lon, count), (x, y) in zip(points, xy):
         color = next(color for limit, _, color in _COUNT_BANDS if count <= limit)
-        parts.append(f'<circle cx="{(x-left)*scale:.3f}" cy="{(y-top)*scale:.3f}" r="4" '
-                     f'fill="{color}" stroke="#183447" stroke-width=".8">'
+        parts.append(f'<circle cx="{(x-left)*scale:.3f}" cy="{(y-top)*scale:.3f}" r="5.5" '
+                     f'fill="{color}" stroke="#24343f" stroke-width="1.4">'
                      f'<title>{lat:g}°, {lon:g}° · {count:,} rows</title></circle>')
         table.append(f'<tr><td>{lat:g}°</td><td>{lon:g}°</td><td>{count:,}</td></tr>')
     parts.extend(['</svg><details><summary>Counts by coordinate</summary><div class="table-wrap"><table><thead>'
@@ -193,7 +341,7 @@ def _location_map(locations, total, surface):
     if not mapped:
         return caption + '<p class="empty">No valid coordinates available for a map.</p>'
     geography = "location-basemap-" + str(surface).encode("utf-8").hex()
-    parts = [caption, '<p><b>Eligible modeling rows per coordinate</b> · Marker color shows quantity. '
+    parts = [caption, '<p><b>Eligible modeling rows per coordinate</b> · Marker colors progress from pale yellow for few rows to deep purple for many. '
              'The same scale applies to every material and region.</p>',
              '<div aria-label="Color legend" style="display:flex;flex-wrap:wrap;gap:1em">']
     for _, label, color in _COUNT_BANDS:
@@ -295,8 +443,10 @@ def exploration_sections(surfaces, *, findings_by_surface=None, numeric_features
         distributions = [picker("Pavement material", zip(headings, distributions))]
         maps = [picker("Pavement material", zip(headings, maps))]
     empty = '<p class="empty">Modeling input rows are unavailable in this saved run.</p>'
-    return (('<p>Feature-to-target associations on all eligible rows, before model weighting. Numeric cells show '
-             'Spearman rank correlation (orange negative, teal positive). Categorical predictors use the unsigned '
-             'correlation ratio. Hover for paired row counts. A dash indicates insufficient variation or support.</p>'
+    return (('<p>Compare every admitted feature with every other feature on this material’s eligible rows, before '
+             'model weighting. Numeric pairs show Spearman rank correlation (−1 to +1, orange for negative values). '
+             'Mixed pairs show the correlation ratio (η). Categorical pairs show bias-corrected Cramér’s V. '
+             'Both categorical measures range from 0 to 1. Hover for complete paired row counts. A dash marks '
+             'fewer than three pairs, constant values or an undefined statistic.</p>'
              + ''.join(matrices)) if matrices else empty,
             ''.join(distributions) or empty, ''.join(maps) or empty)

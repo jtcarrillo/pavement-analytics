@@ -45,12 +45,16 @@ def target_alias(target: str) -> str:
     match = re.fullmatch(r"fam_([A-Za-z0-9_]+) deduct_end", target)
     if match:
         return "level_" + match.group(1)
+    code = re.fullmatch(r"([0-9]+) deduct_total_end", target)
+    if code:
+        return "code_" + code.group(1)
     return "target_" + hashlib.sha256(target.encode()).hexdigest()[:20]
 
 
 def _feature_guard(name: str, targets: list[str]) -> None:
     """Check the original audit cannot accidentally admit an endpoint outcome."""
     if (name in targets or name in {"delta_days", "DetRatePerYear", "row_id", "group_id"}
+            or name.startswith("level_") or re.fullmatch(r"code_[0-9]+", name)
             or name.startswith(("partition_", "_source_", "_pipeline_", "delta_", "export_gap_", "pci_diff_"))
             or name.endswith(("_end", "_delta"))
             or re.search(r" (emerged|regressed|resolved|persistent)$", name)
@@ -173,6 +177,43 @@ def _slot_without_features(table, target, original_target):
             "selection_metric": "mean_interval_weighted_cv_RMSE" if signed else "mean_interval_weighted_cv_MAE", "weight_column": "delta_days"}
 
 
+def _dataset(folder, surface, plan, fallback_targets=()):
+    table = _read(folder / f"{surface}.csv")
+    audit = _read(folder / f"{surface}_feature_audit.csv")
+    if not {"column", "disposition"} <= set(audit) or audit.column.duplicated().any():
+        raise SafeError("FULL_MODEL_FEATURE_AUDIT_INVALID")
+    targets = audit.loc[audit.disposition.eq("TARGET"), "column"].tolist()
+    targets = targets or list(fallback_targets)
+    features = audit.loc[audit.disposition.eq("KEEP"), "column"].tolist()
+    if not set([*targets, *features, "partition_airfield", "delta_days"]) <= set(table):
+        raise SafeError("FULL_MODEL_FEATURE_AUDIT_MISMATCH")
+    for feature in features:
+        _feature_guard(feature, targets)
+    table["group_id"] = table.partition_airfield.astype(str)
+    if table.group_id.str.strip().eq("").any() or not set(table.group_id) <= set(plan.group_id):
+        raise SafeError("FULL_MODEL_GROUP_NOT_IN_SHARED_PLAN")
+    if "partition_fold" in table:
+        observed = pd.to_numeric(table.partition_fold, errors="coerce")
+        expected = table.group_id.map(plan.set_index("group_id").fold)
+        if not observed.eq(expected).all():
+            raise SafeError("FULL_MODEL_PARTITION_ASSIGNMENT_MISMATCH")
+    table["delta_days"] = pd.to_numeric(table.delta_days, errors="coerce")
+    if not np.isfinite(table.delta_days).all() or table.delta_days.le(0).any():
+        raise SafeError("FULL_MODEL_INTERVAL_WEIGHTS_INVALID")
+    return table, features, targets
+
+
+def _check_shared_dataset(primary, individual, features, code_features):
+    # A single row map and a single group/fold plan serve both target datasets.
+    shared = ["_pipeline_model_row", "partition_airfield", "partition_section", "partition_fold", "delta_days", *features]
+    if "partition_original_airfield" in primary or "partition_original_airfield" in individual:
+        shared.append("partition_original_airfield")
+    if (features != code_features or not set(shared) <= set(primary) & set(individual)
+            or primary["_pipeline_model_row"].eq("").any() or primary["_pipeline_model_row"].duplicated().any()
+            or any(not primary[col].equals(individual[col]) for col in shared)):
+        raise SafeError("FULL_MODEL_TARGET_DATASET_ROWS_OR_FEATURES_MISMATCH")
+
+
 def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
                     out: Path | None = None, *, progress=None) -> tuple[list[dict], dict, list[Path]]:
     """Run the local target sweep; return summaries, report audit, and artifacts.
@@ -199,51 +240,46 @@ def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
     all_features, all_climate = set(), set()
     for surface in surfaces:
         folder = pipeline_out / "07_modeling" / "partitioned"
+        stage = _stage_stats(pipeline_report, "07_modeling_" + surface)
+        declared_individual = stage.get("individual_targets", [])
         if not (folder / f"{surface}.csv").is_file():
             raise SafeError("FULL_MODEL_PARTITIONED_TABLE_REQUIRED")
-        table = _read(folder / f"{surface}.csv")
-        audit = _read(folder / f"{surface}_feature_audit.csv")
-        if not {"column", "disposition"} <= set(audit) or audit.column.duplicated().any():
-            raise SafeError("FULL_MODEL_FEATURE_AUDIT_INVALID")
-        targets = audit.loc[audit.disposition.eq("TARGET"), "column"].tolist()
-        if not targets:
-            targets = list(_stage_stats(pipeline_report, "07_modeling_" + surface).get("targets", {}))
-        features = audit.loc[audit.disposition.eq("KEEP"), "column"].tolist()
-        if not set([*targets, *features, "partition_airfield", "delta_days"]) <= set(table):
-            raise SafeError("FULL_MODEL_FEATURE_AUDIT_MISMATCH")
-        for feature in features:
-            _feature_guard(feature, targets)
+        fallback = [name for name in stage.get("targets", {}) if name not in declared_individual]
+        table, features, targets = _dataset(folder, surface, plan, fallback)
         climate = _climate_columns(pipeline_out, surface, features)
-        table["group_id"] = table.partition_airfield.astype(str)
-        if table.group_id.str.strip().eq("").any() or not set(table.group_id) <= set(plan.group_id):
-            raise SafeError("FULL_MODEL_GROUP_NOT_IN_SHARED_PLAN")
-        if "partition_fold" in table:
-            observed = pd.to_numeric(table.partition_fold, errors="coerce")
-            expected = table.group_id.map(plan.set_index("group_id").fold)
-            if not observed.eq(expected).all():
-                raise SafeError("FULL_MODEL_PARTITION_ASSIGNMENT_MISMATCH")
-        table["delta_days"] = pd.to_numeric(table.delta_days, errors="coerce")
-        if not np.isfinite(table.delta_days).all() or table.delta_days.le(0).any():
-            raise SafeError("FULL_MODEL_INTERVAL_WEIGHTS_INVALID")
-        table["row_id"] = np.arange(next_row, next_row + len(table), dtype=int)
+        datasets = [("family", table, targets)]
+        individual_folder = folder / "individual"
+        if declared_individual or (individual_folder / f"{surface}.csv").is_file():
+            individual, code_features, code_targets = _dataset(individual_folder, surface, plan)
+            if ("individual_targets" in stage and set(code_targets) != set(declared_individual)
+                    or not all(re.fullmatch(r"[0-9]+ deduct_total_end", name) for name in code_targets)
+                    or set(code_targets) & set(table) or set(targets) & set(individual)):
+                raise SafeError("FULL_MODEL_TARGET_DATASET_MISMATCH")
+            _check_shared_dataset(table, individual, features, code_features)
+            datasets.append(("individual", individual, code_targets))
+        row_ids = np.arange(next_row, next_row + len(table), dtype=int)
         next_row += len(table)
-        aliases = {}
-        for target in targets:
-            alias = target_alias(target)
-            if alias in aliases or (alias in table and alias != target):
-                raise SafeError("FULL_MODEL_TARGET_ALIAS_COLLISION")
-            aliases[alias] = target
-            table[alias] = pd.to_numeric(table[target], errors="coerce")
-            target_map.append({"material": surface, "target": alias, "original_target": target, **_target_metadata(target)})
         pair_ids = None
-        if "DetRatePerYear" in aliases:
-            pair_ids, evidence = _rate_benchmark(pipeline_out, surface, table, features, plan, cfg)
-            benchmark.extend(evidence)
-        for position, row_id in enumerate(table.row_id):
+        for dataset, source, outcomes in datasets:
+            source["row_id"] = row_ids
+            aliases = {}
+            for target in outcomes:
+                alias = target_alias(target)
+                if alias in aliases or (alias in source and alias != target):
+                    raise SafeError("FULL_MODEL_TARGET_ALIAS_COLLISION")
+                aliases[alias] = target
+                source[alias] = pd.to_numeric(source[target], errors="coerce")
+                target_map.append({"material": surface, "target": alias, "original_target": target,
+                                   "target_dataset": dataset, **_target_metadata(target)})
+            if "DetRatePerYear" in aliases:
+                pair_ids, evidence = _rate_benchmark(pipeline_out, surface, source, features, plan, cfg)
+                benchmark.extend(evidence)
+            prepared.append((surface, dataset, source, features, climate, aliases))
+        curated_rows = table.get("_pipeline_model_row", pd.Series(None, index=table.index, dtype=object))
+        for position, row_id in enumerate(row_ids):
             rows.append({"row_id": int(row_id), "material": surface, "model_csv_row": position + 2,
-                         "curated_row": table.iloc[position].get("_pipeline_model_row"),
+                         "curated_row": curated_rows.iloc[position],
                          "pair_id": pair_ids.iloc[position] if pair_ids is not None else ""})
-        prepared.append((surface, table, features, climate, aliases))
         all_features.update(features)
         all_climate.update(climate)
     kinds = [entry["target_kind"] for entry in target_map]
@@ -260,18 +296,19 @@ def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
     try:
         write_json(staging/"model_fit_budget.json", budget)
         plan.to_csv(staging / "partitions.csv", index=False)
-        pd.DataFrame(target_map, columns=["material", "target", "original_target", "target_kind", "target_units"]).to_csv(staging / "target_map.csv", index=False)
+        pd.DataFrame(target_map, columns=["material", "target", "original_target", "target_kind", "target_units", "target_dataset"]).to_csv(staging / "target_map.csv", index=False)
         if benchmark:
             pd.DataFrame(benchmark).to_csv(staging / "rate_benchmark.csv", index=False)
         pd.DataFrame(rows, columns=["row_id", "material", "model_csv_row", "curated_row", "pair_id"]).to_csv(staging / "row_map.csv", index=False)
         summaries = []
         interval_diagnostics = []
-        for surface, table, features, climate, aliases in prepared:
+        for surface, dataset, table, features, climate, aliases in prepared:
             material_dir = staging / "materials" / surface
-            material_dir.mkdir(parents=True)
-            write_json(material_dir / "features.json", {"features": features, "climate_features": climate})
-            numeric = table[features].apply(pd.to_numeric, errors="coerce")
-            numeric.corr(method="spearman").to_csv(material_dir / "feature_correlations.csv")
+            if dataset == "family":
+                material_dir.mkdir(parents=True)
+                write_json(material_dir / "features.json", {"features": features, "climate_features": climate})
+                numeric = table[features].apply(pd.to_numeric, errors="coerce")
+                numeric.corr(method="spearman").to_csv(material_dir / "feature_correlations.csv")
             for alias, original_target in aliases.items():
                 metadata = _target_metadata(original_target)
                 target_kind = metadata["target_kind"]
@@ -279,23 +316,26 @@ def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
                     progress({"event": "target", "material": surface,
                               "target": original_target, "status": "started"})
                 task_dir = material_dir / alias
+                # Hand fitting and its checkpoint only the admitted X, this y, identity and weights.
+                task_table = table[[*features, "row_id", "group_id", "delta_days", alias]]
                 if features:
                     def model_progress(event):
                         if progress is not None:
                             progress({**event, "material": surface, "target": original_target})
                     def build_task(destination):
-                        result = search_levels(table, features, alias, destination, partitions=plan,
+                        result = search_levels(task_table, features, alias, destination, partitions=plan,
                             climate_features=climate, seed=cfg.get("seed", 42), weight_column="delta_days",
                             model_options=options, progress=model_progress, target_kind=target_kind)
-                        result.update(original_target=original_target, **metadata)
+                        result.update(original_target=original_target, target_dataset=dataset, **metadata)
                         write_json(destination/"summary.json", result)
                         return result
-                    key = task_key(table, plan, features, climate, alias, cfg.get("seed", 42), "delta_days", options,
-                                   target_kind=target_kind, extra={"original_target": original_target})
+                    key = task_key(task_table, plan, features, climate, alias, cfg.get("seed", 42), "delta_days", options,
+                                   target_kind=target_kind, extra={"original_target": original_target, "target_dataset": dataset})
                     cache = Path(options["cache_dir"]) if options["cache_dir"] else pipeline_out/"09_model_tasks"
                     summary = verified_task(cache, key, build_task, task_dir, model_progress)
                 else:
-                    summary = _slot_without_features(table, alias, original_target)
+                    summary = _slot_without_features(task_table, alias, original_target)
+                    summary["target_dataset"] = dataset
                     task_dir.mkdir()
                     write_json(task_dir / "summary.json", summary)
                 if target_kind == "signed_pci_rate":
@@ -312,9 +352,13 @@ def run_full_models(pipeline_out: Path, pipeline_report: dict, cfg: dict,
         climate_stats = [_stage_stats(pipeline_report, "04_climate_" + s) for s in surfaces]
         partition_stats = _stage_stats(pipeline_report, "07_partitions")
         input_stats = _stage_stats(pipeline_report, "01_split")
+        target_mode = "end_inspection_deduct_family_totals"
+        if any(entry["target_dataset"] == "individual" for entry in target_map):
+            target_mode += "_and_individual_codes"
+        if "signed_pci_rate" in kinds:
+            target_mode += "_and_pci_rate"
         audit = {"schema_version": 1, "task_mode": "original_pipeline",
-                 "target_mode": ("end_inspection_deduct_family_totals_and_pci_rate" if "signed_pci_rate" in kinds
-                                 else "end_inspection_deduct_family_totals"), "metric_weighting": "interval_days",
+                 "target_mode": target_mode, "metric_weighting": "interval_days",
                  "observations": {"accounting": {"input_rows": input_stats.get("input_rows"),
                                                    "accepted_rows": input_stats.get("retained_rows"),
                                                    "rejected_rows": input_stats.get("excluded_rows")}},
@@ -353,6 +397,19 @@ def _report_surfaces(models, summaries):
         targets = [row.get("original_target") or row["target"] for row in summaries if row["material"] == material]
         wanted = {*features, *targets, "latitude", "longitude", "_pipeline_model_row"}
         table = pd.read_csv(table_path, usecols=lambda c: c in wanted, dtype=str, keep_default_na=False)
+        individual_targets = [row["original_target"] for row in summaries
+                              if row["material"] == material and row.get("target_dataset") == "individual"]
+        if individual_targets:
+            # Outcomes meet only in the descriptive report. Preserve the curated inspection-pair identity.
+            code_path = folder / "individual" / f"{material}.csv"
+            code_columns = ["_pipeline_model_row", *individual_targets]
+            if not set(code_columns) <= set(_header(code_path)) or "_pipeline_model_row" not in table:
+                raise SafeError("FULL_REPORT_INDIVIDUAL_TARGET_DATASET_MISSING")
+            codes = pd.read_csv(code_path, usecols=code_columns, dtype=str, keep_default_na=False)
+            if (table._pipeline_model_row.duplicated().any() or codes._pipeline_model_row.duplicated().any()
+                    or set(codes._pipeline_model_row) != set(table._pipeline_model_row)):
+                raise SafeError("FULL_REPORT_TARGET_DATASET_ROWS_MISMATCH")
+            table = table.join(codes.set_index("_pipeline_model_row"), on="_pipeline_model_row", validate="one_to_one")
         coords = table.reindex(columns=["latitude", "longitude"])
         curated = models.parent / "06_curated" / f"{material}.csv"
         if ("_pipeline_model_row" in table and {"latitude", "longitude"} <= set(_header(curated))

@@ -16,7 +16,8 @@ import pandas as pd
 from .report_diagnostics import diagnostics_panels
 from .report_guide import SIGNED_PREDICTOR_GUIDE, climate_guide, feature_guide, score_guide
 from .report_targets import target_catalog, target_dictionary_html, target_labels
-from .report_lift import lift_chart, prediction_curves
+from .report_lift import lift_chart, prediction_curves, prediction_values
+from .study_modeling import _score, weighted_median
 from .report_navigation import picker, render_dashboard
 from .report_exploration import exploration_sections
 from .security import SafeError, reject_links
@@ -26,9 +27,10 @@ from .model_comparison import (COMPARISON_COLUMNS, FAMILY_COLUMNS,
 from .model_runtime import TIMING_COLUMNS
 
 SUMMARY_COLUMNS = [
-    "material", "target", "original_target", "target_kind", "target_units", "selection_metric",
+    "material", "target", "original_target", "target_dataset", "target_kind", "target_units", "selection_metric",
     "status", "candidate", "cv_mae", "cv_mae_std", "cv_rmse", "cv_rmse_std",
     "holdout_mae", "holdout_rmse", "holdout_r2", "baseline_mae", "baseline_rmse", "baseline_kind",
+    "holdout_target_mean", "holdout_target_median",
     "baseline_candidate", "baseline_family", "mae_skill", "rmse_skill",
     "valid_target_rows", "valid_target_groups", "development_rows", "development_groups",
     "holdout_rows", "holdout_groups", "nonzero_fraction", "nonclimate_mae", "nonclimate_rmse",
@@ -113,41 +115,52 @@ def _read(path: Path) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def _metrics(row: dict, frame: pd.DataFrame) -> None:
-    """Recompute all available holdout metrics using the saved observation weights."""
+def _holdout_scores(prediction, actual, weights):
+    scores = _score(actual, prediction, weights)
+    return {"holdout_" + key: value for key, value in scores.items()} | {
+        "holdout_target_mean": float(np.average(actual, weights=weights)),
+        "holdout_target_median": weighted_median(actual, weights),
+    }
+
+
+def _metrics(row: dict, frame: pd.DataFrame) -> dict:
+    """Recompute primary holdout metrics and retain exact scores for the older combined export."""
     needed = {"actual", "prediction", "baseline_prediction", "weight"}
     if frame.empty or not needed <= set(frame):
-        return
+        return {}
     values = frame[list(needed)].apply(pd.to_numeric, errors="coerce")
     if not np.isfinite(values.to_numpy()).all() or (values.weight <= 0).any():
         raise SafeError("INVALID_STUDY_REPORT_PREDICTIONS")
-    y, pred, weights = values.actual.to_numpy(), values.prediction.to_numpy(), values.weight.to_numpy()
-    error = y - pred
-    mae = float(np.average(np.abs(error), weights=weights))
-    baseline_error = y - values.baseline_prediction.to_numpy()
-    baseline = float(np.average(np.abs(baseline_error), weights=weights))
-    baseline_rmse = float(np.sqrt(np.average(baseline_error ** 2, weights=weights)))
-    variance = float(np.average((y - np.average(y, weights=weights)) ** 2, weights=weights))
-    mse = float(np.average(error ** 2, weights=weights))
-    row.update(holdout_mae=mae, holdout_rmse=float(np.sqrt(mse)),
-               holdout_r2=1 - mse / variance if variance > 0 else None,
-               baseline_mae=baseline, baseline_rmse=baseline_rmse,
-               mae_skill=1 - mae / baseline if baseline > 0 else None,
-               rmse_skill=1 - np.sqrt(mse) / baseline_rmse if baseline_rmse > 0 else None,
-               holdout_rows=len(frame))
+    expected = row.get("holdout_rows")
+    if _finite(expected) and len(frame) != expected:
+        return {}
+    if "row_id" in frame and (frame.row_id.isna().any() or frame.row_id.duplicated().any()):
+        return {}
+    actual, pred, weights = values.actual.to_numpy(), values.prediction.to_numpy(), values.weight.to_numpy()
+    primary = _holdout_scores(pred, actual, weights)
+    row.update(primary, holdout_rows=len(frame))
     if "group_id" in frame:
         row["holdout_groups"] = frame.group_id.nunique()
-    if "nonclimate_prediction" in frame:
-        other = pd.to_numeric(frame.nonclimate_prediction, errors="coerce").to_numpy()
-        if np.isfinite(other).all():
-            nonclimate = float(np.average(np.abs(y - other), weights=weights))
-            nonclimate_rmse = float(np.sqrt(np.average((y - other) ** 2, weights=weights)))
-            row.update(nonclimate_mae=nonclimate, nonclimate_rmse=nonclimate_rmse,
-                       climate_added_skill=1 - mae / nonclimate if nonclimate > 0 else None,
-                       climate_added_rmse_skill=1 - np.sqrt(mse) / nonclimate_rmse if nonclimate_rmse > 0 else None)
+    observed = {field: primary[field] for field in ("holdout_target_mean", "holdout_target_median")}
+    saved = {"holdout": primary}
+    for prefix, column in [("baseline", "baseline_prediction"), ("nonclimate", "nonclimate_prediction")]:
+        if column not in frame:
+            continue
+        pred = pd.to_numeric(frame[column], errors="coerce").to_numpy()
+        if not np.isfinite(pred).all():
+            continue
+        scores = _score(actual, pred, weights)
+        saved[prefix] = observed | {"holdout_" + key: value for key, value in scores.items()}
+        for metric, value in scores.items():
+            row[prefix + "_" + metric] = value
+        for metric, skill in [("mae", "mae_skill" if prefix == "baseline" else "climate_added_skill"),
+                              ("rmse", "rmse_skill" if prefix == "baseline" else "climate_added_rmse_skill")]:
+            loss = scores[metric]
+            row[skill] = 1 - primary["holdout_" + metric] / loss if loss > 0 else None
+    return saved
 
 
-def _scatter(frame: pd.DataFrame, *, signed_rate: bool = False) -> str:
+def _scatter(frame: pd.DataFrame, *, signed_rate: bool = False, individual: bool = False) -> str:
     if frame.empty or not {"actual", "prediction"} <= set(frame):
         return '<p class="empty">No independent holdout predictions available.</p>'
     frame = frame.loc[np.isfinite(frame[["actual", "prediction"]].to_numpy(float)).all(axis=1)]
@@ -174,6 +187,8 @@ def _scatter(frame: pd.DataFrame, *, signed_rate: bool = False) -> str:
                       f'fill="#117c83" opacity=".5"><title>Actual {_number(point.actual)}; '
                       f'predicted {_number(point.prediction)}</title></circle>')
     observed = 'Observed PCI rate (points/year)' if signed_rate else 'Observed deduct-family total'
+    if individual:
+        observed = 'Observed individual deduct total'
     predicted = 'Predicted PCI rate (points/year)' if signed_rate else 'Predicted total'
     chunks += [f'<text x="257" y="323" text-anchor="middle">{observed}</text>',
                f'<text transform="translate(17 162) rotate(-90)" text-anchor="middle">{predicted}</text>',
@@ -301,7 +316,7 @@ def _coverage(audit: dict, *, has_rate: bool = False, has_deduct: bool = True) -
                    'at new independent locations.</p>')
     if original:
         if has_deduct:
-            result += ('<p>Deduct-family targets are observed totals at the <strong>end inspection of each '
+            result += ('<p>Deduct targets are observed totals at the <strong>end inspection of each '
                    'eligible original-pipeline pair</strong>. The original pairing, distress, PCI and '
                    'Shapley preparation stages determine this population. These targets are not annual '
                    'deduct changes. Target-specific missing values remain excluded only for that target.</p>')
@@ -338,7 +353,8 @@ def _coverage(audit: dict, *, has_rate: bool = False, has_deduct: bool = True) -
 
 
 
-def _model_results(summary, leaders, comparisons, family_importance, candidate_importance, primary_importance, curves):
+def _model_results(summary, leaders, comparisons, family_importance, candidate_importance, primary_importance,
+                   curves, comparison_predictions, primary_scores):
     """Index explanations and scores by exact task, model and predictor set, including older runs."""
     models = {(r["candidate"], r["feature_set"]): r for r in leaders.to_dict("records")}
     for r in comparisons.to_dict("records"):
@@ -350,18 +366,38 @@ def _model_results(summary, leaders, comparisons, family_importance, candidate_i
         if not frame.empty:
             block = frame.loc[frame.metric.eq(metric) & frame.kind.eq("feature")]
             impacts.update({key: values for key, values in block.groupby(["candidate", "feature_set"], sort=False)})
-    for feature_set, candidate_col, prefix in [("all", "candidate", "holdout"), ("nonclimate", "nonclimate_candidate", "nonclimate")]:
-        name = summary.get(candidate_col)
+    baseline = "mean" if _is_signed_rate(summary) else "median"
+    # Older runs save the selected, nonclimate, and training-baseline predictions together.
+    for feature_set, name, prefix in [("all", summary.get("candidate"), "holdout"),
+                                      ("nonclimate", summary.get("nonclimate_candidate"), "nonclimate"),
+                                      ("all", baseline, "baseline"), ("nonclimate", baseline, "baseline")]:
         if not name or pd.isna(name):
             continue
         key = (name, feature_set)
+        if prefix == "baseline" and key not in models:
+            continue
         row = models.setdefault(key, {"candidate": name, "feature_set": feature_set})
-        for loss in ("rmse", "mae"):
-            if _finite(summary.get(prefix + "_" + loss)):
-                row["holdout_" + loss] = summary[prefix + "_" + loss]
-        if feature_set == "all" and not primary_importance.empty:
+        if row.get("comparison_status", row.get("candidate_status", "completed")) != "completed":
+            continue
+        if prefix in primary_scores:
+            row.update(primary_scores[prefix])
+        else:
+            fields = ("rmse", "mae", "r2", "target_mean", "target_median") if prefix == "holdout" else ("rmse", "mae", "r2")
+            for statistic in fields:
+                value = summary.get(prefix + "_" + statistic)
+                if _finite(value):
+                    row["holdout_" + statistic] = value
+        if prefix == "holdout" and not primary_importance.empty:
             impacts.setdefault(key, primary_importance)
-    baseline = "mean" if _is_signed_rate(summary) else "median"
+    if {"candidate", "feature_set"} <= set(comparison_predictions):
+        for key, group in comparison_predictions.groupby(["candidate", "feature_set"], sort=False):
+            row = models.get(key)
+            if row is None or row.get("comparison_status", "completed") != "completed":
+                continue
+            expected = row.get("holdout_rows")
+            values = prediction_values(group, expected if _finite(expected) else summary.get("holdout_rows"))
+            if values is not None:
+                row.update(_holdout_scores(*values))
     for key, row in models.items():
         name, feature_set = key
         skill = row.get("cv_" + metric + "_skill")
@@ -391,11 +427,21 @@ def _ranked_models(rows):
     ranked = sorted(rows, key=lambda r: (not eligible(r), -float(r["skill"]) if _finite(r["skill"]) else np.inf,
                                           r["target"], r["candidate"], r["feature_set"]))
     top = [r for r in ranked if eligible(r)][:5]
-    headers = ["Target", "Model", "Predictors", "CV skill", "Holdout RMSE", "Holdout MAE", "Units"]
+    score_fields = [("Holdout RMSE", "holdout_rmse"), ("Holdout MAE", "holdout_mae"),
+                    ("Holdout R²", "holdout_r2"), ("Target mean", "holdout_target_mean"),
+                    ("Target median", "holdout_target_median")]
+    score_headers = [heading for heading, _ in score_fields]
+    headers = ["Target", "Model", "Predictors", "CV skill", *score_headers, "Units"]
+    context = ('<p>RMSE, MAE, R² and both target summaries use the saved weights on the model’s holdout rows. '
+               'Mean and median describe the observed target in the units shown. R² is unitless. A dash marks '
+               'an unavailable statistic, including R² when every observed value is the same.</p>')
+
+    def score_cells(row):
+        return [_number(row.get(field)) for _, field in score_fields]
 
     def cells(row):
-        return [row["display_target"], row["candidate"], row["feature_set"],
-                _percent(row["skill"]), _number(row.get("holdout_rmse")), _number(row.get("holdout_mae")), row["units"]]
+        return [row["display_target"], row["candidate"], row["feature_set"], _percent(row["skill"]),
+                *score_cells(row), row["units"]]
 
     def impact(row):
         if row["is_baseline"]:
@@ -414,15 +460,15 @@ def _ranked_models(rows):
         status = row.get("comparison_status") or row.get("candidate_status")
         if pd.isna(status):
             status = "Evaluated on holdout" if _finite(row.get("holdout_rmse")) else "Holdout unavailable"
-        scores = _table(["Status", "CV RMSE", "CV MAE", "Holdout RMSE", "Holdout MAE", "Units"], [
-            [status, _number(row.get("cv_rmse")), _number(row.get("cv_mae")), _number(row.get("holdout_rmse")),
-             _number(row.get("holdout_mae")), row["units"]]])
+        scores = _table(["Status", "CV RMSE", "CV MAE", *score_headers, "Units"], [
+            [status, _number(row.get("cv_rmse")), _number(row.get("cv_mae")), *score_cells(row), row["units"]]])
         return scores + '<div class="charts"><div><h3>Feature impact</h3>' + impact(row) + '</div><div>' + lift_chart(
             row["curve"], row["units"]) + '</div></div>'
 
     overview = ('<p>Ranked within this pavement type by development cross-validation skill, the fractional error '
                 'reduction against the same target’s constant baseline. Deduct targets use MAE and signed PCI '
                 'rates use RMSE. Each entry is one model, target and predictor set.</p>')
+    overview += context
     overview += (_table(headers, [cells(r) for r in top]) if top else
                  '<p class="empty">No fitted candidate has both holdout errors and a defined CV skill.</p>')
     top_details = picker("Model and target", [
@@ -436,7 +482,8 @@ def _ranked_models(rows):
         entries = [(r["candidate"] + " · " + r["feature_set"], diagnostics(r))
                    for r in sorted(group, key=lambda r: (r["candidate"], r["feature_set"]))]
         choices.append((target, picker("Model", entries)))
-    return overview, top_details, picker("Target", choices) if choices else '<p>No additional model attempts.</p>'
+    other_details = context + picker("Target", choices) if choices else '<p>No additional model attempts.</p>'
+    return overview, context + top_details, other_details
 
 
 def _model_report_card(rows):
@@ -518,11 +565,16 @@ DOWNLOADS = '<nav aria-label="Download complete results">' + ' '.join(
 def _material_insights(summary_table, importance_table):
     rate_table = summary_table.loc[summary_table.target_kind.eq("signed_pci_rate")].sort_values(["material", "target"])
     deduct_table = summary_table.loc[summary_table.target_kind.ne("signed_pci_rate")]
+    individual = deduct_table.target_dataset.eq("individual")
+    groups = [
+        (rate_table, True, 'Signed PCI rate models', 'Predictors of signed PCI rate'),
+        (deduct_table.loc[~individual], False, 'Which deduct families are most predictable?', 'Predictors across deduct families'),
+        (deduct_table.loc[individual], False, 'Which individual deducts are most predictable?', 'Predictors across individual deducts'),
+    ]
     main = ''
-    for table, signed_rate in [(rate_table, True), (deduct_table, False)]:
+    for table, signed_rate, heading, _ in groups:
         if table.empty:
             continue
-        heading = 'Signed PCI rate models' if signed_rate else 'Which deduct families are most predictable?'
         baseline_name = 'weighted mean' if signed_rate else 'median'
         main += '<section><h2>' + heading + '</h2>'
         if signed_rate:
@@ -550,7 +602,7 @@ def _material_insights(summary_table, importance_table):
                  'observations; it is descriptive, not an accuracy judgment.</p></section>')
     if summary_table.empty:
         main += '<section><p>No target tasks were recorded.</p></section>'
-    for table, signed_rate in [(rate_table, True), (deduct_table, False)]:
+    for table, signed_rate, _, heading in groups:
         strongest = []
         for row in table.to_dict("records"):
             if importance_table.empty:
@@ -569,7 +621,6 @@ def _material_insights(summary_table, importance_table):
                                   '; '.join(labels)])
         if strongest:
             metric = 'RMSE' if signed_rate else 'MAE'
-            heading = 'Predictors of signed PCI rate' if signed_rate else 'Predictors across deduct families'
             main += '<section><h2>' + heading + '</h2>'
             if signed_rate:
                 main += SIGNED_PREDICTOR_GUIDE
@@ -613,6 +664,7 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
             raise SafeError("DUPLICATE_REPORT_TASK")
         seen.add((material, target))
         row = {key: summary.get(key) for key in SUMMARY_COLUMNS}
+        row["target_dataset"] = summary.get("target_dataset", "family")
         names = labels[material]
         row["display_target"] = names.get(target, _target_label(row))
         signed_rate = _is_signed_rate(row)
@@ -635,7 +687,7 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
                 frame.insert(0, "target", target)
                 frame.insert(0, "material", material)
                 comparison_tables[name].append(frame)
-        _metrics(row, predictions)
+        primary_scores = _metrics(row, predictions)
         records.append(row)
         for frame, collection in [(predictions, prediction_tables), (importance, importance_tables), (leaders, leader_tables),
                                   (stage_predictions, stage_prediction_tables), (stage_metrics, stage_metric_tables)]:
@@ -652,7 +704,8 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
         model_rows.extend(_model_results(row, leaders, task_comparisons["candidate_comparisons.csv"],
                                          task_comparisons["family_importance.csv"], task_comparisons["candidate_importance.csv"],
                                          importance, prediction_curves(_path(root, "oof_predictions.csv"),
-                                             task_comparisons["candidate_predictions.csv"], predictions, row)))
+                                             task_comparisons["candidate_predictions.csv"], predictions, row),
+                                         task_comparisons["candidate_predictions.csv"], primary_scores))
         importance = _display_features(importance, names)
         reliable = _true(row.get("importance_reliable"))
         label = _target_label(row)
@@ -674,10 +727,11 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
         if row.get("importance_status") in {"failed", "timed_out"}:
             detail += '<p class="notice">Primary feature explanation status: ' + _text(row["importance_status"]) + '.</p>'
         detail += _table(["MAE skill", "Holdout R²", "Weighted holdout MAE", "Weighted holdout RMSE",
-                          "Baseline MAE", "Baseline RMSE", "Holdout rows / groups"], [[
+                          "Weighted target mean", "Weighted target median", "Baseline MAE", "Baseline RMSE",
+                          "Holdout rows / groups"], [[
             _percent(row.get("mae_skill")), _number(row.get("holdout_r2")),
-            _number(row.get("holdout_mae")), _number(row.get("holdout_rmse")), _number(row.get("baseline_mae")),
-            _number(row.get("baseline_rmse")),
+            _number(row.get("holdout_mae")), _number(row.get("holdout_rmse")), _number(row.get("holdout_target_mean")),
+            _number(row.get("holdout_target_median")), _number(row.get("baseline_mae")), _number(row.get("baseline_rmse")),
             _number(row.get("holdout_rows"), 0) + ' / ' + _number(row.get("holdout_groups"), 0)]])
         if row["mostly_zero_target"]:
             detail += ('<p class="notice">Mostly zero target: ' + _percent(prevalence) +
@@ -749,7 +803,8 @@ def build_study_report(out: Path, summaries: list[dict], audit: dict,
                 detail += ('<p>Permuting the whole climate block increased ' + row["importance_metric"].upper() + ' by <strong>' +
                            _number(block.get("importance_mean")) + '</strong> (repeat SD ' +
                            _number(block.get("importance_std")) + ').</p>')
-        detail += '<div class="charts"><div><h3>Observed versus predicted</h3>' + _scatter(predictions, signed_rate=signed_rate) + '</div>'
+        detail += '<div class="charts"><div><h3>Observed versus predicted</h3>' + _scatter(
+            predictions, signed_rate=signed_rate, individual=row.get('target_dataset') == 'individual') + '</div>'
         detail += '<div><h3>Strongest predictors</h3>' + _importance_chart(importance, metric=row["importance_metric"]) + '</div></div>'
         if not importance.empty:
             feature_rows = [[str(v.get("feature", "")), 'climate' if _true(v.get("is_climate")) else 'other',

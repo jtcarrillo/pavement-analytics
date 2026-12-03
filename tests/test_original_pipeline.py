@@ -109,6 +109,107 @@ class OriginalPipelineRegressionTests(unittest.TestCase):
         self.assertEqual(freeze_eligibility.loc[~freeze_eligibility.eligible, "reason"].tolist(),
                          ["invalid_or_unobserved_target", "invalid_or_unobserved_target"])
 
+    def test_individual_deducts_share_severities_and_keep_separate_model_inputs(self):
+        surface = "AC_AAC_ACC"
+        pipeline = self.pipeline(surfaces=[surface], dr_cv_reps=2, include_pci_rate=True, keep_distress=True)
+        exports = {
+            "graded": {"46L deduct": 2, "46M deduct": 3, "46H deduct": 4, "49L deduct": None},
+            "bare": {"46 deduct": 7, "49L deduct": 1},
+            "partial": {"49H deduct": 4, "55L (SqFt)": 9},
+            "zero": {"46L deduct": None, "51H deduct": 0},
+            "gap": {"46L deduct": 10},
+            "ambiguous": {"46 deduct": 5, "46H deduct": 2},
+        }
+        rows = []
+        for index, (source, channels) in enumerate(exports.items()):
+            row = {"SectionUniqueID": str(index), "delta_days": 365 + index,
+                   "PCI_start": 85 + index, "DetRatePerYear": -1 - index}
+            for when in ("start", "end"):
+                row["_source_file_" + when] = source
+                row["_pipeline_deduct_schema_" + when] = json.dumps([c for c in channels if c.endswith(" deduct")])
+                row.update({c + "_" + when: v for c, v in channels.items()})
+            rows.append(row)
+        write_csv(pipeline.path("04_climate", surface), pd.DataFrame(rows))
+        stats, _ = self.quiet(pipeline.derive_targets, surface)
+        self.assertEqual(stats["ambiguous_deduct_pairs"], 1)
+        df = read_table(pipeline.path("05_targets", surface))
+        targets = df.set_index("_source_file_end")
+        individual = ["46 deduct_total_end", "49 deduct_total_end", "51 deduct_total_end"]
+        family = "fam_ac_other deduct_end"
+        self.assertNotIn("ambiguous", targets.index)
+        self.assertEqual(targets.loc["graded", [*individual[:2], family]].tolist(), [9, 0, 9])
+        self.assertEqual(targets.loc["bare", [*individual[:2], family]].tolist(), [7, 1, 8])
+        self.assertTrue(pd.isna(targets.loc["partial", individual[0]]))
+        self.assertEqual(targets.loc["partial", family], 4)
+        self.assertEqual(targets.loc["zero", [individual[0], individual[2], family]].tolist(), [0, 0, 0])
+        self.assertTrue(pd.isna(targets.loc["graded", individual[2]]))
+        self.assertNotIn("55 deduct_total_end", targets)
+        coverage = pd.read_csv(pipeline.out / "05_targets" / f"{surface}_code_target_coverage.csv", dtype={"code": str})
+        audit = coverage.loc[coverage.endpoint.eq("end") & coverage.code.eq("46")].set_index("source")
+        self.assertEqual(json.loads(audit.loc["graded", "exported_channels"]), ["46H deduct", "46L deduct", "46M deduct"])
+        self.assertEqual(audit.loc["partial", "finite_target_rows"], 0)
+
+        df["export_gap_start"] = 0
+        df["export_gap_end"] = df._source_file_end.eq("gap").astype(int)
+        write_csv(pipeline.path("06_curated", surface), df)
+        stats, _ = self.quiet(pipeline.modeling, surface)
+        self.assertEqual(stats["individual_targets"], individual)
+        partition_stats, _ = self.quiet(pipeline.partitions)
+        self.assertIn(individual[2], partition_stats["target_readiness"][surface])
+        folder = pipeline.out / "07_modeling" / "partitioned"
+        primary = read_table(folder / f"{surface}.csv")
+        detail = read_table(folder / "individual" / f"{surface}.csv")
+        self.assertFalse(set(individual) & set(primary))
+        self.assertNotIn(family, detail)
+        self.assertNotIn("DetRatePerYear", detail)
+        self.assertFalse(any(c.startswith("fam_") and c.endswith("_end") for c in detail))
+        gap = detail.partition_original_airfield.eq("gap")
+        self.assertTrue(detail.loc[gap, individual].isna().all().all())
+        self.assertFalse(primary.loc[gap, "DetRatePerYear"].isna().any())
+        common_columns = primary.columns.intersection(detail.columns)
+        pd.testing.assert_frame_equal(primary[common_columns], detail[common_columns])
+        for source, labels in ((folder, pipeline.target_names(surface)), (folder / "individual", individual)):
+            audit = read_table(source / f"{surface}_feature_audit.csv")
+            self.assertEqual(set(audit.loc[audit.disposition.eq("TARGET"), "column"]), set(labels))
+            features = audit.loc[audit.disposition.eq("KEEP"), "column"]
+            self.assertIn("PCI_start", features.tolist())
+            self.assertFalse(features.str.endswith(("_end", "_delta")).any())
+            self.assertFalse(features.isin(["delta_days", "DetRatePerYear"]).any())
+
+    def test_code_from_quarantined_endpoint_remains_an_unobserved_task(self):
+        surface = "PCC"
+        for only_invalid in (False, True):
+            with self.subTest(only_invalid=only_invalid):
+                pipeline = self.pipeline(output_dir=str(self.root / f"invalid_{only_invalid}"))
+                # An end-only channel in a source distinct from its start source.
+                rows = [{"_source_file_start": "initial", "_source_file_end": "bad_export",
+                         "_pipeline_deduct_schema_start": "[]", "_pipeline_deduct_schema_end": '["64H deduct"]',
+                         "64H deduct_end": "invalid", "PCI_start": 85, "SectionUniqueID": "1", "delta_days": 365}]
+                if not only_invalid:
+                    rows.append({"_source_file_start": "other", "_source_file_end": "other",
+                                 "_pipeline_deduct_schema_start": "[]", "_pipeline_deduct_schema_end": '["70L deduct"]',
+                                 "70L deduct_end": 4, "PCI_start": 90, "SectionUniqueID": "2", "delta_days": 500})
+                write_csv(pipeline.path("04_climate", surface), pd.DataFrame(rows))
+                self.quiet(pipeline.derive_targets, surface)
+                df = read_table(pipeline.path("05_targets", surface))
+                self.assertEqual(len(df), 0 if only_invalid else 1)
+                self.assertTrue(df["64 deduct_total_end"].isna().all())
+                self.assertNotIn("64 deduct_total_start", df)
+                if not only_invalid:
+                    self.assertEqual(df["70 deduct_total_end"].tolist(), [4])
+                    self.assertEqual(df["fam_pcc_freeze_thaw deduct_end"].tolist(), [4])
+                audit = pd.read_csv(pipeline.out / "05_targets" / "PCC_code_target_coverage.csv", dtype={"code": str})
+                evidence = audit.loc[audit.source.eq("bad_export") & audit.code.eq("64")].iloc[0]
+                self.assertEqual(json.loads(evidence.exported_channels), ["64H deduct"])
+                self.assertEqual(evidence.rows, 0)
+                self.assertEqual(evidence.finite_target_rows, 0)
+                df["export_gap_start"], df["export_gap_end"] = 0, 0
+                write_csv(pipeline.path("06_curated", surface), df)
+                stats, _ = self.quiet(pipeline.modeling, surface)
+                self.assertIn("64 deduct_total_end", stats["individual_targets"])
+                self.assertEqual(stats["targets"]["64 deduct_total_end"]["count"], 0)
+                self.assertFalse(stats["target_trainable"]["64 deduct_total_end"])
+
     def model_frame(self):
         return pd.DataFrame({
             "SectionUniqueID": ["001", "002", "003", "004"],

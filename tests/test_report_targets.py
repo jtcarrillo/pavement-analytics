@@ -56,6 +56,35 @@ class TargetDictionaryTests(unittest.TestCase):
             self.assertEqual(result["AC"]["level_custom"].columns, ("87 l Deduct",))
             self.assertEqual(result["PCC"]["level_custom"].columns, ("87H DEDUCT",))
 
+    def test_individual_code_dictionary_uses_its_own_ending_export_channels(self):
+        with temporary_directory() as tmp:
+            workspace = Path(tmp)
+            root = workspace / "pipeline" / "09_local_models"
+            root.mkdir(parents=True)
+            stage = root.parent / "05_targets"
+            stage.mkdir()
+            (workspace / "full_setup_report.json").write_text(json.dumps({"sources": [
+                {"normalized": "a.csv", "normalization_mapping": {"46 m Deduct": "46M deduct"}},
+                {"normalized": "b.csv", "normalization_mapping": {
+                    "46 l DEDUCT": "46L deduct", "46 h DEDUCT": "46H deduct", "49deduct": "49 deduct"}}]}))
+            with (stage / "AC_code_target_coverage.csv").open("w") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["source", "endpoint", "code", "exported_channels", "observed_codes", "missing_codes"])
+                writer.writerow(["a.csv", "start", "46", '["46M deduct"]', '["46"]', '[]'])
+                writer.writerow(["b.csv", "end", "46", '["46L deduct","46H deduct"]', '["46"]', '[]'])
+                writer.writerow(["b.csv", "end", "49", '["49 deduct"]', '["49"]', '[]'])
+            target = "46 deduct_total_end"
+            result = target_catalog(root, [{"material": "AC", "target": "code_46", "original_target": target}],
+                                    full=True)["AC"]
+            self.assertEqual(target_labels(result)["code_46"], "46 deduct · individual code")
+            self.assertEqual(result[target].codes, ("46",))
+            self.assertEqual(result[target].columns, ("46 h DEDUCT", "46 l DEDUCT"))
+            html = target_dictionary_html(result)
+            self.assertIn("2 low, 3 medium and 5 high deduct points give 10", html)
+            self.assertIn("Blanks in exported channels count as zero", html)
+            self.assertIn("separate modeling datasets", html)
+            self.assertIn("missing when the export has no deduct column", html)
+
     def test_endpoint_original_headers_source_spelling_and_custom_code_membership(self):
         with temporary_directory() as tmp:
             workspace = Path(tmp)

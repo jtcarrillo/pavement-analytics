@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from pavement_analytics.cli import main
+from pavement_analytics.families import DEFAULT_FAMILIES
 from pavement_analytics.full import prepare_full
 from pavement_analytics.original import era5
 from pavement_analytics.original.common import Run
@@ -41,6 +42,7 @@ class FullPipelineTests(unittest.TestCase):
                  "Inspected Surface Type": "PCC", "IsConstruction": "no",
                  "Original Construction Year": 2017,
                  "64L deduct": 2 + group + section + offset,
+                 "64M deduct": group % 3, "64H deduct": section,
                  "64L (Slabs)": 2 + group + section + offset,
                  "70L deduct": 0, "70L (Slabs)": 0, "62L deduct": 0,
                  "InspectedSlabs": 100, "Years since Major MR": year - 2017}
@@ -213,6 +215,16 @@ class FullPipelineTests(unittest.TestCase):
                 np.testing.assert_allclose(reported.sort_values("row_id").actual,
                                            predictions.sort_values("row_id").actual)
 
+    def assert_pcc_deduct_sweep(self, summary):
+        expected_families = {f"fam_{name} deduct_end" for name in DEFAULT_FAMILIES}
+        expected_codes = {f"{code} deduct_total_end" for code in (62, 64, 70)}
+        deducts = summary.loc[~summary.original_target.eq("DetRatePerYear")]
+        self.assertEqual(set(deducts.loc[deducts.target_dataset.eq("family"), "original_target"]),
+                         expected_families)
+        self.assertEqual(set(deducts.loc[deducts.target_dataset.eq("individual"), "original_target"]),
+                         expected_codes)
+        self.assertEqual(len(deducts), len(expected_families) + len(expected_codes))
+
     def test_every_original_stage_then_modeling_report_and_verified_resume(self):
         legacy_checkout = self.root / "legacy_checkout"
         legacy_checkout.mkdir()
@@ -268,10 +280,7 @@ class FullPipelineTests(unittest.TestCase):
             np.testing.assert_allclose(curated.filter(regex=f"^loss_shap_.*_{end}$").sum(axis=1),
                                        100 - curated[f"pci_calc_{end}"])
         summary = pd.read_csv(pipeline / "10_report/target_summary.csv")
-        self.assertEqual(len(summary), 12)
-        deducts = summary.loc[~summary.original_target.eq("DetRatePerYear")]
-        self.assertEqual(len(deducts), 11)
-        self.assertTrue(deducts.original_target.str.endswith(" deduct_end").all())
+        self.assert_pcc_deduct_sweep(summary)
         self.assert_signed_rate_outputs(pipeline, ["PCC"])
         html = (pipeline / "10_report/dashboard.html").read_text()
         qualification = json.loads((pipeline/"11_qualification/qualification.json").read_text())
@@ -362,12 +371,37 @@ class FullPipelineTests(unittest.TestCase):
         self.run_cli("--quiet")
         pipeline = self.work / "pipeline"
         summary = pd.read_csv(pipeline / "10_report/target_summary.csv")
-        self.assertEqual(len(summary), 11)
-        self.assertTrue(summary.original_target.str.endswith(" deduct_end").all())
+        self.assert_pcc_deduct_sweep(summary)
         self.assertFalse(summary.original_target.eq("DetRatePerYear").any())
         self.assertFalse((pipeline / "09_local_models/materials/PCC/DetRatePerYear").exists())
         features = json.loads((pipeline / "09_local_models/materials/PCC/features.json").read_text())["features"]
         self.assertNotIn("DetRatePerYear", features)
+        partitioned = pipeline / "07_modeling/partitioned"
+        family = pd.read_csv(partitioned / "PCC.csv")
+        individual = pd.read_csv(partitioned / "individual/PCC.csv")
+        self.assertFalse(set(features) & set(summary.original_target))
+        for dataset, table in (("family", family), ("individual", individual)):
+            own = set(summary.loc[summary.target_dataset.eq(dataset), "original_target"])
+            other = set(summary.original_target) - own
+            self.assertTrue(own <= set(table))
+            self.assertFalse(other & set(table))
+        shared = [*features, "partition_airfield", "partition_fold", "_pipeline_model_row", "delta_days"]
+        pd.testing.assert_frame_equal(individual[shared], family[shared])
+        curated = pd.read_csv(pipeline / "06_curated/PCC.csv").iloc[individual._pipeline_model_row.to_numpy()]
+        pooled = curated[["64L deduct_end", "64M deduct_end", "64H deduct_end"]].sum(axis=1)
+        np.testing.assert_allclose(individual["64 deduct_total_end"], pooled)
+        self.assertTrue(individual["70 deduct_total_end"].eq(0).all())
+        task = pipeline / "09_local_models/materials/PCC/code_64"
+        fitted = joblib.load(task / "model.joblib")
+        self.assertEqual(fitted["features"], features)
+        self.assertNotIn("delta_days", features)
+        predictions = pd.read_csv(task / "holdout_predictions.csv")
+        self.assertGreater(len(predictions), 0)
+        row_map = pd.read_csv(pipeline / "09_local_models/row_map.csv").set_index("row_id")
+        heldout = individual.iloc[row_map.loc[predictions.row_id, "model_csv_row"].to_numpy(dtype=int) - 2]
+        np.testing.assert_allclose(predictions.actual, heldout["64 deduct_total_end"])
+        np.testing.assert_allclose(predictions.weight, heldout.delta_days)
+        self.assertTrue(heldout.partition_fold.eq(-1).all())
 
     def test_qualification_retains_empty_materials_as_explicit_tasks(self):
         self.settings.update(surfaces=["PCC", "APC", "AC_AAC_ACC"],
